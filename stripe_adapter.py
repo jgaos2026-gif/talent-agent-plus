@@ -7,9 +7,10 @@ prefix, and creates real Checkout Sessions / PaymentIntents through the
 Stripe REST API using only the standard library (urllib). There is no
 `stripe` package dependency — the live Render service is stdlib-only.
 
-Modes:
-  * sk_live_... -> "live"      (real money; the jgaos2026 account)
-  * sk_test_... -> "test"      (Stripe test mode)
+Modes (secret-key prefix; Stripe's Dashboard creates restricted keys,
+rk_live_/rk_test_, by default, and standard keys, sk_live_/sk_test_):
+  * sk_live_... / rk_live_... -> "live"      (real money; the jgaos2026 account)
+  * sk_test_... / rk_test_... -> "test"      (Stripe test mode)
   * unset / anything else -> "not_connected" (everything keeps working
     exactly as today: receipt-only, Stripe NOT_CONNECTED, charges refused)
 
@@ -44,8 +45,11 @@ import urllib.request
 from talent_agent_plus import AgentError, TIERS, normalize_tier
 
 API_BASE = "https://api.stripe.com/v1"
-LIVE_PREFIX = "sk_live_"
-TEST_PREFIX = "sk_test_"
+# Stripe issues restricted keys (rk_live_/rk_test_) by default in the
+# Dashboard, and standard keys (sk_live_/sk_test_). Both are real API
+# keys for the same account and mode; accept both.
+LIVE_PREFIXES = ("sk_live_", "rk_live_")
+TEST_PREFIXES = ("sk_test_", "rk_test_")
 
 
 class StripeError(AgentError):
@@ -64,9 +68,9 @@ def detect_mode(secret_key: str | None) -> str:
     """live / test / not_connected, from the secret-key prefix only."""
     if not secret_key:
         return "not_connected"
-    if secret_key.startswith(LIVE_PREFIX):
+    if secret_key.startswith(LIVE_PREFIXES):
         return "live"
-    if secret_key.startswith(TEST_PREFIX):
+    if secret_key.startswith(TEST_PREFIXES):
         return "test"
     return "not_connected"
 

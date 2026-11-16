@@ -3,7 +3,7 @@
 Connects this app's AVA instance to the ONE shared AVA memory: one
 identity `ava`, one hash-chained memory every instance reads and
 writes, she lives in the Stitch. Design: AVA-UNIFIED-DESIGN.md
-(2026-11-05); migration supabase/migrations/001_ava_unified.sql
+(2026-11-05); migration supabase/migrations/002_ava_unified.sql
 (identical copy — apply it in the Supabase dashboard; see below).
 
 One identity (public by design — fingerprint, never a private key):
@@ -69,6 +69,8 @@ import hashlib
 import json
 import os
 import re
+import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -91,6 +93,47 @@ IDENTITY = {"v2_resident": AVA_V2_RESIDENT, "v3_key_id": AVA_V3_KEY_ID,
 _RPC_TIMEOUT = 10.0
 _GATE_RE = re.compile(r"AVA_GATE_REFUSED layer=([a-z]+)")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+# -- immune layer (fabric v4.1.1 detection + quarantine) -----------------
+# The adapter reads the chain head and verifies a proposed write; it
+# NEVER writes the chain. Detections surface here as GateRefused
+# ("immune") and are recorded as Decision Records by ava_authority.
+# Absent adapter -> the six-layer gate still runs on its own.
+
+def _load_immune_adapter():
+    candidates = [os.environ.get("JGA_IMMUNE_ADAPTER_DIR"),
+                  os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "..", "..", "bct", "integrity-fabric-v4",
+                               "integration"),
+                  os.path.expanduser("~/workspace/bct/integrity-fabric-v4"
+                                     "/integration")]
+    for c in candidates:
+        if c and os.path.isfile(os.path.join(c, "adapter.py")):
+            if c not in sys.path:
+                sys.path.insert(0, c)
+            try:
+                import adapter as _adapter  # noqa: E402
+                return _adapter
+            except Exception:
+                return None
+    return None
+
+
+_ADAPTER = _load_immune_adapter()
+
+
+def _immune_state_dir(explicit=None):
+    """Durable immune state needs a durable path. Default is a
+    per-process temp dir: on Render the filesystem is ephemeral, so
+    cross-restart replay persistence needs JGA_IMMUNE_STATE_DIR set
+    to durable storage (or immune_data_dir passed in)."""
+    if explicit:
+        return explicit
+    env = os.environ.get("JGA_IMMUNE_STATE_DIR")
+    if env:
+        return env
+    return tempfile.mkdtemp(prefix="tap-immune-")
 
 
 class AvaBraidError(Exception):
@@ -248,7 +291,8 @@ class AvaBraid:
     local verbatim mirror. Fail-safe: never raises on initialize,
     never logs a key, never retries in a loop."""
 
-    def __init__(self, url=None, key=None, source=SOURCE, request_fn=None):
+    def __init__(self, url=None, key=None, source=SOURCE, request_fn=None,
+                 immune_data_dir=None):
         self._url = (url if url is not None
                      else (os.environ.get("SUPABASE_URL") or "").strip()).rstrip("/")
         self._key = (key if key is not None
@@ -262,6 +306,15 @@ class AvaBraid:
         # the durable store; this is only a cache, never ahead of it.
         self._local = {}
         self._local_head = GENESIS
+        # Immune layer: detection + quarantine on the write path.
+        self.immune = None
+        self.immune_error = None
+        if _ADAPTER is not None:
+            try:
+                self.immune = _ADAPTER.ImmuneLayer(
+                    _immune_state_dir(immune_data_dir), source_id=source)
+            except Exception as e:  # noqa: BLE001 - degraded, not fatal
+                self.immune_error = "%s: %s" % (type(e).__name__, e)
 
     @classmethod
     def from_env(cls, source=SOURCE):
@@ -287,7 +340,10 @@ class AvaBraid:
                 "state": self._state, "reason": self._state_reason,
                 "identity": dict(IDENTITY),
                 "local_entries": len(self._local),
-                "local_head": self._local_head}
+                "local_head": self._local_head,
+                "immune": (self.immune.status() if self.immune is not None
+                           else {"available": False,
+                                 "error": self.immune_error})}
 
     def _headers(self):
         return {"apikey": self._key,
@@ -413,7 +469,33 @@ class AvaBraid:
         the shared chain first and retries; if it still cannot mirror
         (divergence), the shared write stands and the entry is
         returned with a local_mirror note — the shared chain is the
-        durable store, the mirror is only a cache. Returns the entry."""
+        durable store, the mirror is only a cache. Returns the entry.
+
+        The immune layer runs BEFORE the gate: a tampered/forged entry
+        quarantines its strand and is refused as layer "immune". An
+        entry already in the local mirror is refused here as the
+        gate's "transaction" layer (existing behaviour) so a benign
+        local duplicate never quarantines a strand; the immune replay
+        check then covers restarts, where the mirror is empty. The
+        linkage check is skipped (chain_head None): the local mirror
+        may lag, and the shared chain's gate is authoritative for
+        previous_hash."""
+        e = entry or {}
+        if e.get("entry_id") in self._local:
+            raise GateRefused("transaction", "entry_id already present")
+        if self.immune is not None:
+            verdict = self.immune.detect_and_quarantine(
+                None,
+                {"strand": e.get("thread_id") or "unknown",
+                 "entry_id": e.get("entry_id"),
+                 "entry_hash": e.get("entry_hash"),
+                 "previous_hash": e.get("previous_hash"),
+                 "data": e.get("text") or "",
+                 "nonce": e.get("entry_id"),
+                 "source_id": self.source},
+                recompute_hash=lambda ev: compute_entry_hash(entry))
+            if not verdict.ok:
+                raise GateRefused("immune", verdict.reason)
         ok, layer, reason = gate_entry(entry, head=self._local_head,
                                        known_entry_ids=set(self._local),
                                        source=self.source, check_head=False)
