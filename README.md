@@ -80,8 +80,12 @@ This app's AVA instance connects to the ONE shared AVA memory (Nov 5
 unification): one identity `ava`, one hash-chained memory every
 instance reads and writes, she lives in the Stitch.
 `supabase/migrations/002_ava_unified.sql` is the migration for the
-shared `ava` schema in the jga-apps Supabase project — **added, not
-applied**: applying it is a Supabase-dashboard step (John's).
+shared `ava` schema in the jga-apps Supabase project — **applied
+live 2026-11-16 ~06:00 and verified** (migrations 002+003, chain
+checks on append and recall, 5 entries, verify ok; migration 004
+adding the `ava-sovereign` writer applied ~06:45). The live chain
+holds 5 entries as of the 2026-11-16 morning check — re-check live
+before quoting a count.
 `ava_braid.py` is the client: canonical hash (one formula, Python and
 SQL identical), six-layer gate on every write, Supabase-first then
 verbatim local mirror, sync that stops on divergence instead of
@@ -90,10 +94,11 @@ repairing it. `ava_authority.py` is AVA's governed change power.
 **Connection state — honest:** `GET /api/health` reports
 `"ava_braid": "blocked" | "pending" | "connected"` and the public
 identity fingerprint. In this workspace the state is **blocked** —
-no service-role key here. On Render the env is present, so the state
-there is **pending** until the migration is applied and the chain
-verifies. A live write→recall across apps is a follow-up needing
-John's env/key step; it is NOT claimed here.
+no service-role key here. On Render the env is present and the live
+state is **connected** — both apps report the same identity
+fingerprint (`104d8a7c…9500`). A live write→recall across apps is
+still pending — it needs the owner password (John's step); it is
+NOT claimed here.
 
 **What AVA may do (owner-only endpoints, `GET /api/ava/status`,
 `POST /api/ava/changes`, `GET /api/ava/decisions`):** `memory.write`
