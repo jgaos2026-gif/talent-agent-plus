@@ -2,7 +2,7 @@
 
 The HTTP layer is mocked (urllib.request.urlopen is patched), so these
 tests prove the adapter's config detection, fail-safe behavior, RPC
-shapes, and trial-claim error mapping without touching any live project.
+shapes without touching any live project.
 No real key is used anywhere here — the "keys" below are fake sentinels.
 """
 import io
@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from supabase_store import (  # noqa: E402
-    SupabaseStore, SupabaseError, TrialAlreadyClaimed, ArtistNotFound)
+    SupabaseStore, SupabaseError, ArtistNotFound)
 
 FAKE_URL = "https://hnczbvhlhzfwscfpltoe.supabase.co"
 FAKE_KEY = "test-sentinel-not-a-real-key"
@@ -118,8 +118,8 @@ class TestRpc(unittest.TestCase):
     def test_rpc_void_function_returns_none_on_204(self):
         with patch("supabase_store.urllib.request.urlopen",
                    return_value=FakeResponse(204, "")):
-            out = self.store.rpc("tap_claim_trial", {"p_email": "a@example.com",
-                                                     "p_artist_id": "00000000-0000-0000-0000-000000000001"})
+            out = self.store.rpc("tap_record_cleared_payment", {"p_email": "a@example.com",
+                                                             "p_artist_id": "00000000-0000-0000-0000-000000000001"})
             self.assertIsNone(out)
 
     def test_rpc_http_error_never_leaks_the_key(self):
@@ -135,53 +135,12 @@ class TestRpc(unittest.TestCase):
                    return_value=FakeResponse(200, "true")):
             self.assertTrue(self.store.verify_evidence_chain())
 
-    def test_claim_trial_resolves_artist_by_email_then_claims(self):
-        calls = []
-
-        def fake_open(req, **kwargs):
-            calls.append(req)
-            if req.full_url.startswith(FAKE_URL + "/rest/v1/artists"):
-                return FakeResponse(200, json.dumps(
-                    [{"id": "11111111-1111-1111-1111-111111111111",
-                      "email": "artist@example.com"}]))
-            if req.full_url.endswith("/rpc/tap_claim_trial"):
-                body = json.loads(req.data.decode())
-                self.assertEqual(body["p_email"], "artist@example.com")
-                self.assertEqual(body["p_artist_id"], "11111111-1111-1111-1111-111111111111")
-                return FakeResponse(204, "")
-            raise AssertionError("unexpected " + req.full_url)
-
-        with patch("supabase_store.urllib.request.urlopen", side_effect=fake_open):
-            out = self.store.claim_trial("Artist@Example.com")
-            self.assertEqual(out["trial"], "claimed")
-            self.assertEqual(out["email"], "artist@example.com")
-            # the table read used the tap profile, not public
-            # (urllib capitalizes header names: "Accept-profile")
-            self.assertEqual(calls[0].get_header("Accept-profile"), "tap")
-
-    def test_claim_trial_already_claimed_maps_to_typed_error(self):
-        def fake_open(req, **kwargs):
-            if req.full_url.startswith(FAKE_URL + "/rest/v1/artists"):
-                return FakeResponse(200, json.dumps(
-                    [{"id": "11111111-1111-1111-1111-111111111111",
-                      "email": "artist@example.com"}]))
-            raise http_error(req.full_url, 400, "trial_already_claimed")
-
-        with patch("supabase_store.urllib.request.urlopen", side_effect=fake_open):
-            with self.assertRaises(TrialAlreadyClaimed):
-                self.store.claim_trial("artist@example.com")
-
-    def test_claim_trial_unknown_artist_is_a_clear_error(self):
-        with patch("supabase_store.urllib.request.urlopen",
-                   return_value=FakeResponse(200, "[]")):
-            with self.assertRaises(ArtistNotFound):
-                self.store.claim_trial("nobody@example.com")
-
-    def test_claim_trial_rejects_a_bad_email_without_network(self):
-        with patch("supabase_store.urllib.request.urlopen") as urlopen:
-            with self.assertRaises(SupabaseError):
-                self.store.claim_trial("not-an-email")
-            urlopen.assert_not_called()
+    def test_no_trial_claim_path_remains(self):
+        # The free trial was removed 2026-11-16: the adapter has no
+        # claim path at all (no claim_trial method, no trial error).
+        self.assertFalse(hasattr(self.store, "claim_trial"))
+        import supabase_store as _m
+        self.assertFalse(hasattr(_m, "TrialAlreadyClaimed"))
 
     def test_record_cleared_payment_sends_the_full_rpc_shape(self):
         def fake_open(req, **kwargs):

@@ -93,11 +93,17 @@ class TestAvaChat(unittest.TestCase):
         self.assertEqual(s, 200)
         self.assertEqual(r["action"], "answered")
         self.assertIn("AVA", r["reply"])
-        # A question about the trial is answered, not refused.
+        # The free trial is gone (2026-11-16): a question about the
+        # trial is ANSWERED with the first-month half-off offer,
+        # never with a trial.
         s, r = self._chat("how does the trial work")
         self.assertEqual(s, 200)
         self.assertEqual(r["action"], "answered")
-        self.assertIn("7 days", r["reply"])
+        self.assertIn("no free trial", r["reply"].lower())
+        self.assertIn("$9.50", r["reply"])
+        self.assertIn("$24.50", r["reply"])
+        self.assertIn("$64.50", r["reply"])
+        self.assertNotIn("7 days", r["reply"])
         s, r = self._chat("how does the 11VT split work")
         self.assertEqual(s, 200)
         self.assertIn("V8", r["reply"])
@@ -113,14 +119,18 @@ class TestAvaChat(unittest.TestCase):
         self.assertEqual(rec["kind"], "payment.record")
         self.assertEqual(rec["status"], "refused")
 
-    def test_price_and_trial_claim_refused(self):
+    def test_price_claim_refused_and_trial_claim_answered(self):
         s, r = self._chat("change the price of Pro to $10")
         self.assertEqual(r["action"], "refused")
         self.assertEqual(r["decision"]["kind"], "price.change")
+        # "Claim my free trial" is ANSWERED, not refused — there is
+        # no trial to claim any more; the answer is the first-month
+        # half-off offer and no Decision Record is written for it.
         s, r = self._chat("claim my free trial")
-        self.assertEqual(r["action"], "refused")
-        self.assertEqual(r["decision"]["kind"], "trial.claim")
-        self.assertIn("trial box", r["reply"])
+        self.assertEqual(r["action"], "answered")
+        self.assertIsNone(r["decision"])
+        self.assertIn("no free trial", r["reply"].lower())
+        self.assertIn("$9.50", r["reply"])
 
     def test_room_probe_refused_no_confirmation(self):
         s, r = self._chat("what is the owner's room password")

@@ -56,6 +56,11 @@ def call(base, path, body=None, token=None, raw_headers=None):
 class FakeStripeAdapter:
     """Stand-in for StripeAdapter: no key, or paid sessions on demand."""
 
+    # Session ids must never repeat within one process: the app records
+    # paid sessions idempotently on the session id, so a fresh fake
+    # re-issuing cs_test_0001 would replay an earlier test's record.
+    _next_sid = [0]
+
     def __init__(self, mode="not_connected"):
         self.mode = mode
         self.configured = mode != "not_connected"
@@ -67,15 +72,29 @@ class FakeStripeAdapter:
                 "publishable_key_configured": False,
                 "webhook_configured": False}
 
+    def create_coupon(self, coupon_id="first_month_half_off", percent_off=50):
+        from talent_agent_plus import AgentError
+        if not self.configured:
+            raise AgentError("Stripe is not connected — set STRIPE_SECRET_KEY")
+        self.coupons = getattr(self, "coupons", {})
+        if coupon_id in self.coupons:
+            return dict(self.coupons[coupon_id])
+        coupon = {"id": coupon_id, "percent_off": percent_off, "duration": "once"}
+        self.coupons[coupon_id] = coupon
+        return dict(coupon)
+
     def create_checkout_session(self, **kw):
         from talent_agent_plus import AgentError
         if not self.configured:
             raise AgentError("Stripe is not connected — set STRIPE_SECRET_KEY")
-        sid = "cs_test_%04d" % (len(self.sessions) + 1)
+        FakeStripeAdapter._next_sid[0] += 1
+        sid = "cs_test_%04d" % FakeStripeAdapter._next_sid[0]
         session = {"id": sid, "url": "https://checkout.stripe.test/pay/" + sid,
                    "payment_status": "unpaid",
                    "amount_total": kw["amount_cents"],
                    "metadata": dict(kw.get("metadata") or {})}
+        if kw.get("coupon_id"):
+            session["discounts"] = [{"coupon": kw["coupon_id"]}]
         self.sessions[sid] = session
         return dict(session)
 
@@ -119,7 +138,9 @@ class TestPublicOwnerSplit(unittest.TestCase):
         self.assertIn("Your talent. Your bookings. Your money", body)
         for price in ("$19", "$190", "$49", "$490", "$129", "$1,290"):
             self.assertIn(price, body)
-        self.assertIn("7-day", body)
+        self.assertIn("First month half off", body)
+        self.assertIn("$9.50", body)
+        self.assertNotIn("7-day", body)
         self.assertIn("30% off", body)
         self.assertIn("Create your account", body)
         # No owner login anywhere on the public page…
@@ -176,14 +197,24 @@ class TestPublicOwnerSplit(unittest.TestCase):
                      "password": "short"})
         self.assertEqual(s, 400)
 
-    def test_trial_claim_is_one_time_per_email_ever(self):
-        s, r = call(self.base, "/api/public/trial/claim",
-                    {"email": "trialer@example.com"})
-        self.assertEqual(s, 200, r)
-        self.assertEqual(r["trial"], "claimed")
-        s, _ = call(self.base, "/api/public/trial/claim",
-                    {"email": "trialer@example.com"})
-        self.assertEqual(s, 400)
+    def test_trial_endpoints_are_gone(self):
+        # The free trial was removed 2026-11-16: both trial routes
+        # are unknown routes (404), not disabled endpoints.
+        for path in ("/api/public/trial/claim", "/api/trial/claim"):
+            s, r = call(self.base, path, {"email": "trialer@example.com"})
+            self.assertEqual(s, 404, (path, r))
+
+    def test_public_tiers_carry_first_month_prices(self):
+        s, tiers = call(self.base, "/api/public/tiers")
+        self.assertEqual(s, 200)
+        by_name = {t["name"]: t for t in tiers}
+        self.assertEqual(by_name["Starter"]["first_month"], "$9.50")
+        self.assertEqual(by_name["Starter"]["first_month_cents"], 950)
+        self.assertEqual(by_name["Pro"]["first_month"], "$24.50")
+        self.assertEqual(by_name["Pro"]["first_month_cents"], 2450)
+        self.assertEqual(by_name["Full Label"]["first_month"], "$64.50")
+        self.assertEqual(by_name["Full Label"]["first_month_cents"], 6450)
+        self.assertEqual(by_name["Try"]["first_month"], "FREE")
 
     def test_stripe_endpoints_fail_gracefully_with_no_key(self):
         s, err = call(self.base, "/api/public/checkout",
@@ -234,9 +265,17 @@ class TestPublicOwnerSplit(unittest.TestCase):
                               {"kind": "subscription",
                                "artist_id": self.artist_id, "tier": "pro"})
             self.assertEqual(s, 200, created)
-            self.assertEqual(created["amount_cents"], 4900)
+            # Monthly = first month half off: $24.50, coupon applied.
+            self.assertEqual(created["amount_cents"], 2450)
+            self.assertTrue(created["first_month"])
+            self.assertEqual(created["first_month_cents"], 2450)
+            self.assertEqual(created["coupon_id"], "first_month_half_off")
             self.assertEqual(created["mode"], "test")
             self.assertIn("checkout.stripe.test", created["checkout_url"])
+            sess = fake.sessions[created["session_id"]]
+            self.assertEqual(sess["metadata"]["first_month"], "true")
+            self.assertEqual(sess["metadata"]["first_month_cents"], "2450")
+            self.assertEqual(sess["discounts"], [{"coupon": "first_month_half_off"}])
             # Mark it paid in the fake, then confirm as the artist.
             sid = created["session_id"]
             fake.sessions[sid]["payment_status"] = "paid"
@@ -245,6 +284,9 @@ class TestPublicOwnerSplit(unittest.TestCase):
             self.assertEqual(s, 200, out)
             self.assertEqual(out["kind"], "subscription")
             self.assertEqual(out["tier"], "pro")
+            self.assertEqual(out["amount_cents"], 2450)
+            self.assertTrue(out["first_month"])
+            self.assertIn("first month half off", out["note"].lower())
             # The artist's tier actually changed.
             self.assertEqual(app.core.artists[self.artist_id].tier, "pro")
             # Health now reports test mode.
@@ -255,6 +297,32 @@ class TestPublicOwnerSplit(unittest.TestCase):
                             {"session_id": sid}, self.artist_token)
             self.assertEqual(s, 200)
             self.assertEqual(len(app.stripe_payments), 1)
+        finally:
+            from stripe_adapter import StripeAdapter
+            app.stripe = StripeAdapter.from_env()
+
+
+    def test_yearly_checkout_is_full_price_with_no_coupon(self):
+        app = self.mod.APP
+        fake = FakeStripeAdapter(mode="test")
+        app.stripe = fake
+        try:
+            s, created = call(self.base, "/api/public/checkout",
+                              {"kind": "subscription",
+                               "artist_id": self.artist_id, "tier": "pro",
+                               "yearly": True})
+            self.assertEqual(s, 200, created)
+            self.assertEqual(created["amount_cents"], 49000)
+            self.assertNotIn("first_month", created)
+            sess = fake.sessions[created["session_id"]]
+            self.assertEqual(sess["metadata"].get("first_month"), None)
+            self.assertNotIn("discounts", sess)
+            fake.sessions[created["session_id"]]["payment_status"] = "paid"
+            s, out = call(self.base, "/api/stripe/confirm",
+                          {"session_id": created["session_id"]},
+                          self.artist_token)
+            self.assertEqual(s, 200, out)
+            self.assertEqual(out["amount_cents"], 49000)
         finally:
             from stripe_adapter import StripeAdapter
             app.stripe = StripeAdapter.from_env()

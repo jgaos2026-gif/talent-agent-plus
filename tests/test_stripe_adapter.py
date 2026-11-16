@@ -28,6 +28,13 @@ class FakeStripe:
 
     def http_post(self, path, fields):
         self.posts.append((path, dict(fields)))
+        if path == "/coupons":
+            if getattr(self, "coupon_exists", False):
+                raise StripeError("Stripe request failed (HTTP 400): "
+                                  "resource_already_exists")
+            self.coupon_exists = True
+            return {"id": fields["id"], "percent_off": int(fields["percent_off"]),
+                    "duration": fields["duration"]}
         if path == "/checkout/sessions":
             sid = "cs_test_%04d" % (len(self.posts))
             session = {"id": sid, "url": "https://checkout.stripe.test/pay/" + sid,
@@ -35,6 +42,8 @@ class FakeStripe:
                        "amount_total": int(fields["line_items[0][price_data][unit_amount]"]),
                        "metadata": {k[9:-1]: v for k, v in fields.items()
                                     if k.startswith("metadata[")}}
+            if fields.get("discounts[0][coupon]"):
+                session["discounts"] = [{"coupon": fields["discounts[0][coupon]"]}]
             self.sessions[sid] = session
             return dict(session)
         if path == "/payment_intents":
@@ -44,6 +53,9 @@ class FakeStripe:
 
     def http_get(self, path):
         self.gets.append(path)
+        if path.startswith("/coupons/"):
+            return {"id": path.rsplit("/", 1)[-1], "percent_off": 50,
+                    "duration": "once"}
         sid = path.rsplit("/", 1)[-1]
         if sid in self.sessions:
             return dict(self.sessions[sid])
@@ -143,6 +155,40 @@ class TestCheckoutWithMockedStripe(unittest.TestCase):
         self.assertEqual(fields["mode"], "subscription")
         self.assertEqual(fields["line_items[0][price_data][recurring][interval]"], "month")
         self.assertEqual(s["amount_total"], 1900)
+
+    def test_create_coupon_posts_once_50_percent(self):
+        c = self.ad.create_coupon()
+        self.assertEqual(c["id"], "first_month_half_off")
+        self.assertEqual(c["percent_off"], 50)
+        self.assertEqual(c["duration"], "once")
+        path, fields = self.fake.posts[-1]
+        self.assertEqual(path, "/coupons")
+        self.assertEqual(fields["percent_off"], "50")
+        self.assertEqual(fields["duration"], "once")
+
+    def test_create_coupon_reuses_existing_coupon(self):
+        self.ad.create_coupon()
+        # Stripe says the id already exists: the same id is reused,
+        # no second coupon is created.
+        self.fake.coupon_exists = True
+        c = self.ad.create_coupon()
+        self.assertEqual(c["id"], "first_month_half_off")
+        self.assertEqual(c["percent_off"], 50)
+
+    def test_checkout_session_with_coupon_carries_discount(self):
+        s = self.ad.create_checkout_session(
+            amount_cents=950, subscription=True, interval="month",
+            coupon_id="first_month_half_off",
+            metadata={"kind": "subscription", "tier": "starter"})
+        self.assertEqual(s["discounts"], [{"coupon": "first_month_half_off"}])
+        path, fields = self.fake.posts[-1]
+        self.assertEqual(fields["discounts[0][coupon]"], "first_month_half_off")
+
+    def test_checkout_session_without_coupon_has_no_discount(self):
+        s = self.ad.create_checkout_session(
+            amount_cents=1900, subscription=True, interval="month",
+            metadata={"kind": "subscription", "tier": "starter"})
+        self.assertNotIn("discounts", s)
 
     def test_payment_intent(self):
         pi = self.ad.create_payment_intent(amount_cents=5000, description="merch")
