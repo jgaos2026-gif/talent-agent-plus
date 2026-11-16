@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import threading
 
-from talent_agent_plus import TalentAgent, AgentError
+from talent_agent_plus import TalentAgent, AgentError, reflex_probe
+import bct_verify  # noqa: E402
 from secure_agent import SecureAgent, AuthError, OWNER
 from merchant_store import MerchantStore
 from roles import Promoter, Producer, Secretary
@@ -31,6 +32,7 @@ from branding import BRAND, PRODUCT, COLORS, STYLE, header_text
 from calls import CallLog
 from payment_connections import PaymentConnections
 from showcase import Showcase
+from stripe_adapter import StripeAdapter, tier_price_cents
 
 
 class TalentAgentPlusComplete:
@@ -47,6 +49,15 @@ class TalentAgentPlusComplete:
         self.calls = CallLog()
         self.payments = PaymentConnections()
         self.showcase = Showcase(self.core)
+        # Stripe adapter (env keys; "not_connected" when unset — the app
+        # keeps working receipt-only, exactly as before).
+        self.stripe = StripeAdapter.from_env()
+        # Completed Stripe payments, keyed by session id (idempotency:
+        # confirming the same paid session twice records it once).
+        self.stripe_payments: list[dict] = []
+        self._recorded_stripe_sessions: dict[str, dict] = {}
+        # Checkout sessions created here, awaiting confirmation.
+        self._pending_checkouts: dict[str, dict] = {}
         self._lock = threading.RLock()
 
     # -- auth passthrough (owner sets up, artists log in) ---------------
@@ -342,15 +353,310 @@ class TalentAgentPlusComplete:
         self._artist_only(token, artist_id)
         return self.calls.list_calls(artist_id)
 
-    # -- payment connections (registry only, no processor) ---------------
+    # -- payment connections (registry + live Stripe adapter) ----------
     def payment_status(self, token):
         self.secure._require(token)
-        return self.payments.status()
+        st = self.payments.status()
+        # The registry now reflects the live adapter: a configured key
+        # means Stripe is connected (live or test); unset stays
+        # NOT_CONNECTED, exactly as before.
+        mode = self.stripe.mode
+        st["connections"]["stripe"]["status"] = {
+            "live": "CONNECTED_LIVE", "test": "CONNECTED_TEST",
+            "not_connected": "NOT_CONNECTED"}[mode]
+        st["connections"]["stripe"]["note"] = (
+            "Stripe Checkout via the adapter (env keys); charges are "
+            "recorded through collect()/clear_merch_order() once Stripe "
+            "reports them paid." if self.stripe.configured else
+            "No Stripe key configured — receipt-only.")
+        st["stripe_adapter"] = self.stripe.status()
+        return st
 
     def register_payment_name(self, token, name):
         if self.secure._require(token) != OWNER:
             raise AuthError("only the owner can register a payment processor name")
         return self.payments.register_name(name)
+
+    # -- public signup (no token: the sales site's create-account) -----
+    def public_signup(self, name: str, email: str, password: str) -> dict:
+        """Create an artist account from the public site. The artist
+        starts on the Try tier (free); a paid tier is set only after a
+        Stripe checkout for that tier is confirmed paid. A second
+        account for the same email is refused. Returns the artist
+        record (no password material, ever)."""
+        if not isinstance(name, str) or not name.strip():
+            raise AgentError("an account needs a name")
+        email = (email or "").strip().lower()
+        if not email or "@" not in email:
+            raise AgentError("a real email is required to create an account")
+        if len(password or "") < 8:
+            raise AgentError("password must be at least 8 characters")
+        with self._lock:
+            if any(a.email == email for a in self.core.artists.values()):
+                raise AgentError("an account already exists for %s" % email)
+            artist = self.core.add_artist(name.strip(), skills=[], location="",
+                                          tier="try", email=email)
+            self.secure.set_artist_password(artist.artist_id, password)
+            return artist
+
+    # -- Stripe checkout + recording ------------------------------------
+    def create_stripe_checkout(self, token, *, kind: str, artist_id: str | None = None,
+                               tier: str | None = None, yearly: bool = False,
+                               booking_id: str | None = None,
+                               order_id: str | None = None,
+                               success_url: str = "", cancel_url: str = "") -> dict:
+        """Create a Stripe Checkout Session (signed-in flow). kind is one
+        of 'subscription' (tier upgrade), 'booking' (pay a completed
+        booking), or 'merch' (pay a confirmed merch order). Amounts come
+        from the engine (tier table / booking pay / order total) — never
+        from the caller — so a checkout can never be created for a
+        different amount than the thing it pays for. Raises AgentError
+        when Stripe is not connected (graceful: no crash, no charge)."""
+        principal = self.secure._require(token)
+        if kind not in ("subscription", "booking", "merch"):
+            raise AgentError("unknown checkout kind %r" % kind)
+        metadata: dict[str, str] = {"kind": kind}
+        if kind == "subscription":
+            if artist_id not in self.core.artists:
+                raise AgentError("unknown artist %r" % artist_id)
+            if principal != OWNER and principal != artist_id:
+                raise AuthError("may not buy a subscription for another artist")
+            if not tier:
+                raise AgentError("a tier is required for a subscription checkout")
+            amount = tier_price_cents(tier, yearly=bool(yearly))
+            if amount <= 0:
+                raise AgentError("the Try tier is free — no checkout is needed")
+            from talent_agent_plus import normalize_tier as _nt
+            metadata.update({"artist_id": artist_id, "tier": _nt(tier),
+                             "yearly": "true" if yearly else "false"})
+            description = "Talent Agent Plus — %s tier (%s)" % (
+                _nt(tier), "yearly" if yearly else "monthly")
+            session = self.stripe.create_checkout_session(
+                amount_cents=amount, description=description,
+                success_url=success_url, cancel_url=cancel_url,
+                metadata=metadata, subscription=True,
+                interval="year" if yearly else "month")
+        elif kind == "booking":
+            booking = self.core.bookings.get(booking_id or "")
+            if booking is None:
+                raise AgentError("unknown booking %r" % booking_id)
+            if principal != OWNER and principal != booking.artist_id:
+                raise AuthError("may not pay another artist's booking")
+            if booking.state != "COMPLETED":
+                raise AgentError("only a COMPLETED booking can be paid (now %s)" % booking.state)
+            amount = booking.pay_cents
+            metadata.update({"artist_id": booking.artist_id, "booking_id": booking.booking_id})
+            session = self.stripe.create_checkout_session(
+                amount_cents=amount,
+                description="Talent Agent Plus — booking %s" % booking.booking_id,
+                success_url=success_url, cancel_url=cancel_url, metadata=metadata)
+        else:  # merch
+            order = self.store.orders.get(order_id or "")
+            if order is None:
+                raise AgentError("unknown order %r" % order_id)
+            if principal != OWNER and principal != order.artist_id:
+                raise AuthError("may not pay another artist's order")
+            if order.state != "CONFIRMED":
+                raise AgentError("only a CONFIRMED merch order can be paid (now %s)" % order.state)
+            amount = order.total_cents
+            metadata.update({"artist_id": order.artist_id, "order_id": order.order_id})
+            session = self.stripe.create_checkout_session(
+                amount_cents=amount,
+                description="Talent Agent Plus — merch order %s" % order.order_id,
+                success_url=success_url, cancel_url=cancel_url, metadata=metadata)
+        record = {"session_id": session.get("id"), "kind": kind,
+                  "amount_cents": amount, "mode": self.stripe.mode,
+                  "metadata": dict(metadata)}
+        with self._lock:
+            self._pending_checkouts[session.get("id")] = record
+        return {"checkout_url": session.get("url"), "session_id": session.get("id"),
+                "kind": kind, "amount_cents": amount, "mode": self.stripe.mode}
+
+    def create_public_subscription_checkout(self, *, artist_id: str, tier: str,
+                                          yearly: bool = False,
+                                          success_url: str = "",
+                                          cancel_url: str = "") -> dict:
+        """The public sales site's checkout (no sign-in needed to start
+        paying — the artist account already exists from signup). Same
+        engine-priced amounts as the signed-in flow."""
+        if artist_id not in self.core.artists:
+            raise AgentError("unknown artist %r" % artist_id)
+        amount = tier_price_cents(tier, yearly=bool(yearly))
+        if amount <= 0:
+            raise AgentError("the Try tier is free — no checkout is needed")
+        from talent_agent_plus import normalize_tier as _nt
+        metadata = {"kind": "subscription", "artist_id": artist_id,
+                    "tier": _nt(tier), "yearly": "true" if yearly else "false"}
+        session = self.stripe.create_checkout_session(
+            amount_cents=amount,
+            description="Talent Agent Plus — %s tier (%s)" % (
+                _nt(tier), "yearly" if yearly else "monthly"),
+            success_url=success_url, cancel_url=cancel_url,
+            metadata=metadata, subscription=True,
+            interval="year" if yearly else "month")
+        record = {"session_id": session.get("id"), "kind": "subscription",
+                  "amount_cents": amount, "mode": self.stripe.mode,
+                  "metadata": dict(metadata)}
+        with self._lock:
+            self._pending_checkouts[session.get("id")] = record
+        return {"checkout_url": session.get("url"), "session_id": session.get("id"),
+                "kind": "subscription", "amount_cents": amount, "mode": self.stripe.mode}
+
+    def _record_paid_session(self, session: dict, actor: str) -> dict:
+        """Record a Stripe-paid Checkout Session. Booking and merch
+        payments go through the EXISTING receipt paths — collect() /
+        clear_merch_order() — so they land in the same 11VT ledger, with
+        the same sealed split, as any recorded receipt. A subscription
+        payment is different on purpose: tiers are a flat software
+        subscription, NOT a commission (tiers.py), so the subscription
+        fee is platform revenue, not artist cleared money, and is NOT
+        run through the artist 11VT split; it is recorded as a Stripe
+        payment record and the artist's tier is set. Idempotent on the
+        Stripe session id: confirming twice records once."""
+        if not self.stripe.session_paid(session):
+            raise AgentError("Stripe session %s is not paid; nothing is recorded"
+                             % session.get("id"))
+        session_id = session.get("id")
+        with self._lock:
+            if session_id in self._recorded_stripe_sessions:
+                return dict(self._recorded_stripe_sessions[session_id])
+        metadata = session.get("metadata") or {}
+        pending = self._pending_checkouts.get(session_id) or {}
+        kind = metadata.get("kind") or pending.get("metadata", {}).get("kind")
+        amount = session.get("amount_total")
+        if amount is None:
+            amount = pending.get("amount_cents")
+        if not isinstance(amount, int) or amount <= 0:
+            raise AgentError("Stripe session %s has no usable paid amount" % session_id)
+        if kind == "booking":
+            booking_id = metadata.get("booking_id") or pending.get("metadata", {}).get("booking_id")
+            booking = self.core.bookings.get(booking_id or "")
+            if booking is None:
+                raise AgentError("paid session names an unknown booking %r" % booking_id)
+            if amount != booking.pay_cents:
+                raise AgentError("Stripe paid %s but booking %s pays %s; refused"
+                                 % (amount, booking_id, booking.pay_cents))
+            receipt = self.core.collect(booking_id, amount, "gig-pay-cleared")
+            out = {"ok": True, "kind": "booking", "stripe_session_id": session_id,
+                   "mode": self.stripe.mode, "receipt": receipt,
+                   "artist_id": booking.artist_id, "booking_id": booking_id,
+                   "amount_cents": amount, "stage": "gig-pay-cleared"}
+        elif kind == "merch":
+            order_id = metadata.get("order_id") or pending.get("metadata", {}).get("order_id")
+            order = self.store.orders.get(order_id or "")
+            if order is None:
+                raise AgentError("paid session names an unknown order %r" % order_id)
+            if amount != order.total_cents:
+                raise AgentError("Stripe paid %s but order %s totals %s; refused"
+                                 % (amount, order_id, order.total_cents))
+            receipt = self.store.clear_order(order_id, amount, key=self.core._key)
+            out = {"ok": True, "kind": "merch", "stripe_session_id": session_id,
+                   "mode": self.stripe.mode, "receipt": receipt,
+                   "artist_id": order.artist_id, "order_id": order_id,
+                   "amount_cents": amount, "stage": "merch-cleared"}
+        elif kind == "subscription":
+            artist_id = metadata.get("artist_id") or pending.get("metadata", {}).get("artist_id")
+            tier = metadata.get("tier") or pending.get("metadata", {}).get("tier")
+            if artist_id not in self.core.artists:
+                raise AgentError("paid session names an unknown artist %r" % artist_id)
+            expected = tier_price_cents(tier, yearly=(metadata.get("yearly") == "true"))
+            if amount != expected:
+                raise AgentError("Stripe paid %s but the %s tier costs %s; refused"
+                                 % (amount, tier, expected))
+            self.core.set_tier(artist_id, tier)
+            out = {"ok": True, "kind": "subscription", "stripe_session_id": session_id,
+                   "mode": self.stripe.mode, "receipt": None,
+                   "artist_id": artist_id, "tier": tier,
+                   "amount_cents": amount, "stage": "subscription",
+                   "note": "Flat software subscription, not a commission — "
+                           "no 11VT split (tiers.py). Tier set to %s." % tier}
+        else:
+            raise AgentError("paid Stripe session %s has no known kind %r"
+                             % (session_id, kind))
+        with self._lock:
+            self._recorded_stripe_sessions[session_id] = dict(out)
+            self.stripe_payments.append(dict(out))
+        return out
+
+    def record_stripe_payment(self, token, session_id: str) -> dict:
+        """Confirm a paid Checkout Session (signed-in flow). The caller
+        must be the owner or the artist the payment belongs to; the
+        session is re-fetched from Stripe, so a client claim alone never
+        records a payment."""
+        principal = self.secure._require(token)
+        session = self.stripe.retrieve_checkout_session(session_id)
+        metadata = session.get("metadata") or {}
+        pending = self._pending_checkouts.get(session_id) or {}
+        artist_id = (metadata.get("artist_id")
+                     or pending.get("metadata", {}).get("artist_id"))
+        if principal != OWNER and artist_id and principal != artist_id:
+            raise AuthError("may not confirm another artist's payment")
+        return self._record_paid_session(session, principal)
+
+    def record_stripe_webhook(self, session: dict) -> dict:
+        """Confirm a paid Checkout Session from a verified Stripe webhook
+        (server-to-server; the webhook signature is the authentication).
+        The session dict comes from the webhook event itself."""
+        return self._record_paid_session(session, OWNER)
+
+    # -- owner-only overview / BCT proof --------------------------------
+    def owner_overview(self, token) -> dict:
+        if self.secure._require(token) != OWNER:
+            raise AuthError("owner only")
+        return {"product": "Talent Agent Plus", "stripe": self.stripe.status(),
+                "artists": len(self.core.artists),
+                "bookings": len(self.core.bookings),
+                "receipts": len(self.core.receipts),
+                "cleared_cents_total": sum(r["cleared_cents"] for r in self.core.receipts),
+                "merch_receipts": len(self.store.receipts),
+                "merch_cleared_cents_total": sum(r["cleared_cents"] for r in self.store.receipts),
+                "trial_claims": len(self.core.trial_claims),
+                "stripe_payments_recorded": len(self.stripe_payments),
+                "pending_checkouts": len(self._pending_checkouts),
+                "bct_chain_heads": len(self.core._bct_chain_head),
+                "bct_rejections": len(self.core._bct_rejections),
+                "reflex_events": len(self.core.reflex_events),
+                "banking_execution": "NONE_LEDGER_RECEIPT_ONLY"}
+
+    def bct_proof(self, token) -> dict:
+        """Owner-only proof panel: the BCT transition gate state for this
+        app (chain heads, rejections) plus the deterministic reflex probe.
+        The Supabase evidence-chain check is merged by the server when a
+        durable store is live. Simulation-only reflex content is labelled
+        as such; nothing here certifies anything.
+
+        v1.1: every booking is verified individually — the recorded
+        chain head must equal the hash of the booking's CURRENT state,
+        exactly like Jay's Graphic Arts' per-order panel. A booking
+        with no chain yet (no transition since it was offered — its
+        first transition certifies it) reports verified False with
+        has_chain False, never as a failure. ``all_verified`` is True
+        only when every chained booking verifies and there are no
+        rejections."""
+        if self.secure._require(token) != OWNER:
+            raise AuthError("owner only")
+        bookings = []
+        for bid, b in self.core.bookings.items():
+            expected = bct_verify.state_hash({"booking_id": bid, "state": b.state})
+            head = self.core._bct_chain_head.get(bid)
+            bookings.append({
+                "booking_id": bid,
+                "state": b.state,
+                "chain_head": head,
+                "expected_state_hash": expected,
+                "verified": head == expected,
+                "has_chain": head is not None,
+            })
+        rejections = list(self.core._bct_rejections)
+        return {"simulation_only": True,
+                "bookings": bookings,
+                "all_verified": (all(item["verified"] for item in bookings
+                                     if item["has_chain"])
+                                 and not rejections),
+                "bct_chain_heads": dict(self.core._bct_chain_head),
+                "bct_rejections": rejections,
+                "reflex_probe": reflex_probe(),
+                "reflex_events": list(self.core.reflex_events)}
 
     def functions(self, token):
         """Every public function in this app, piece by piece, with what it does."""
@@ -372,11 +678,14 @@ class TalentAgentPlusComplete:
             "calls": ["schedule_call", "draft_call_script", "log_call", "list_calls"],
             "bookings": ["offer_booking", "approve_booking", "confirm_booking", "reject_booking",
                          "cancel_booking", "complete_booking", "booking_calendar", "agenda"],
-            "payments": ["payment_status", "register_payment_name"],
+            "payments": ["payment_status", "register_payment_name",
+                         "create_stripe_checkout", "record_stripe_payment",
+                         "create_public_subscription_checkout"],
             "discover": ["publish_profile", "unpublish_profile", "add_sample",
                          "browse_artists", "browse_samples", "request_connection",
                          "artist_connect_requests", "decide_connect_request"],
-            "payment_note": "No processor is connected. Charges are refused by design; cleared money is recorded and split only.",
+            "owner": ["owner_overview", "bct_proof", "public_signup"],
+            "payment_note": "Stripe Checkout via the adapter when a key is configured (live/test by key prefix); unset stays receipt-only. Cleared money is recorded and split with 11VT only after Stripe reports it paid.",
         }
 
     # -- discover: public showcase (no token for browsing) ---------------

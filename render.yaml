@@ -14,3 +14,16 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
+      # Stripe (live account acct_1UYZ8kDj8oZFH00u, jgaos2026@gmail.com).
+      # sync: false — set the real values in the Render dashboard, never
+      # in this file. Unset = Stripe NOT_CONNECTED, receipt-only, exactly
+      # as before. Mode follows the secret key prefix (sk_live_ / sk_test_).
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_PUBLISHABLE_KEY
+        sync: false
+      # Stripe webhook signing secret (whsec_...). Needed only for the
+      # /api/stripe/webhook endpoint; without it, webhooks are refused
+      # and payments are confirmed through /api/stripe/confirm instead.
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false

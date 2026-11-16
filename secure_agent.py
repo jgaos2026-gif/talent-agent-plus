@@ -88,6 +88,16 @@ class SecureAgent:
             raise AuthError("only the owner can set an artist password")
         if artist_id not in self.core.artists:
             raise AgentError(f"unknown artist {artist_id!r}")
+        self.set_artist_password(artist_id, password)
+
+    def set_artist_password(self, artist_id: str, password: str) -> None:
+        """Set an artist password without an owner token. Called ONLY by
+        the server's public-signup path (combined.public_signup), which
+        has just created that artist — never by a caller asserting an
+        identity. Every other password set goes through
+        register_artist_password() above."""
+        if artist_id not in self.core.artists:
+            raise AgentError(f"unknown artist {artist_id!r}")
         with self._lock:
             salt = secrets.token_bytes(16)
             self._credentials[artist_id] = (salt, _hash_password(password, salt))

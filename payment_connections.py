@@ -1,12 +1,14 @@
 """Payment connections — a registry, NOT a processor. Read this first.
 
-Status, verified from John's own history (2026-11-02, still true here):
-  * Stripe: NOT_CONNECTED. John confirmed connecting with
-    Jaysgraphicarts@gmail.com, but the OAuth step was never
-    completed in evidence, and the site's Stripe form ownership is
-    UNVERIFIED. Do NOT record Stripe as verified, and do NOT send
-    a customer to that form, until a connection returns an account
-    context and its verification status is checked.
+Status, verified from John's own history (2026-11-02, updated 2026-11-16):
+  * Stripe: connected through the adapter (stripe_adapter.py) WHEN a
+    key is configured in the environment — live for sk_live_, test for
+    sk_test_. The live account is acct_1UYZ8kDj8oZFH00u
+    (jgaos2026@gmail.com). With no key set, Stripe is NOT_CONNECTED
+    and the app stays receipt-only, exactly as before. The old
+    "OAuth never completed" note below is the pre-adapter history;
+    the registry status is now driven by the adapter (see
+    combined.payment_status()).
   * No other processor is configured in this app.
 
 What this module does:
@@ -20,10 +22,13 @@ What this module does:
     store file.
   * Enforces the money rule at the boundary: this app records
     cleared money and splits it with 11VT, receipt-only. It moves
-    NO bank funds. A future processor adapter must be a separate
-    module, owner-approved, with its own tests, before any charge
-    is attempted — and cleared money in this app must never be
-    confused with a processor's "charge succeeded" event.
+    NO bank funds directly. Charges go through Stripe Checkout via
+    the adapter (stripe_adapter.py) — a separate, owner-approved
+    module with its own tests — and cleared money in this app is
+    recorded only after Stripe reports the session paid (see
+    combined.record_stripe_payment()). Cleared money in this app
+    must never be confused with a processor's "charge succeeded"
+    event until that recording step runs.
 
 If a future build claims "payments connected," check this
 registry first. A name in this list is not a connection.
@@ -67,5 +72,8 @@ class PaymentConnections:
         return self._registry[name]
 
     def charge(self, *args, **kwargs):
-        raise AgentError("No payment processor is connected in this app. Charges are refused by design. "
-                         "Record cleared money with collect()/clear_merch_order() only, after it actually clears elsewhere.")
+        raise AgentError("No direct charge path exists in this registry. "
+                         "Charges go through Stripe Checkout via the adapter "
+                         "(combined.create_stripe_checkout), and cleared money "
+                         "is recorded with collect()/clear_merch_order() only, "
+                         "after Stripe reports it paid.")
