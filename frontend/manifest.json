@@ -1,1 +1,26 @@
-{"background_color":"#0a0a0a","description":"Talent Agent Plus by JGA Enterprise — find gigs, book with your approval, track pay with open 11VT splits, sell merch, and run promotion. Secure checkout via Stripe.","display":"standalone","icons":[{"sizes":"512x512","src":"/frontend/icon.svg","type":"image/svg+xml"}],"name":"Talent Agent Plus","short_name":"Talent Agent Plus","start_url":"/","theme_color":"#d4af37"}
+{
+  "background_color": "#0a0a0a",
+  "description": "Talent Agent Plus by JGA Enterprise \u2014 find gigs, book with your approval, track pay with open 11VT splits, sell merch, and run promotion. Secure checkout via Stripe.",
+  "display": "standalone",
+  "icons": [
+    {
+      "sizes": "192x192",
+      "src": "/frontend/icon-192.png",
+      "type": "image/png"
+    },
+    {
+      "sizes": "512x512",
+      "src": "/frontend/icon-512.png",
+      "type": "image/png"
+    },
+    {
+      "sizes": "512x512",
+      "src": "/frontend/icon.svg",
+      "type": "image/svg+xml"
+    }
+  ],
+  "name": "Talent Agent Plus",
+  "short_name": "Talent Agent Plus",
+  "start_url": "/",
+  "theme_color": "#d4af37"
+}
