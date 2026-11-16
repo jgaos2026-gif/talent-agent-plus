@@ -1,13 +1,14 @@
 /* Talent Agent Plus — public site script (v1.1).
-   Sales page only: tiers, signup, trial, public checkout, Discover,
+   Sales page only: tiers, signup, public checkout, Discover,
    artist sign-in. No owner login here, no owner-portal route in this
    file: after an artist signs in, the server hands the dashboard
    entry to the authenticated session (/api/app-entry).
    Offline: tiers + Discover are cached in localStorage and shown with
    a clear STALE note + timestamp when the network is down; signups,
-   trial claims, checkouts and connection requests queue in the
+   checkouts and connection requests queue in the
    outbox (see outbox.js) and sync on reconnect — a payment queued
-   offline is PENDING, never paid. */
+   offline is PENDING, never paid. There is no free trial any more:
+   the first month on a monthly plan is half off. */
 var token = localStorage.getItem("tap_token") || "";
 var principal = localStorage.getItem("tap_principal") || "";
 function v(id){ return document.getElementById(id).value; }
@@ -66,32 +67,28 @@ async function loadTiers(){
 function renderTiers(tiers, stale, at){
   var box=document.getElementById("tiers"); if(!box) return;
   box.innerHTML = tiers.map(function(t){
-    return "<div class='card'><h3>"+t.name+" — "+t.monthly+(t.yearly!=="FREE"?" / "+t.yearly+" yearly":"")+"</h3><ul>"+
+    var first = (t.first_month && t.first_month!=="FREE")
+      ? " — "+t.first_month+" first month, then "+t.monthly+"/month" : "";
+    return "<div class='card'><h3>"+t.name+" — "+t.monthly+(t.yearly!=="FREE"?" / "+t.yearly+" yearly":"")+first+"</h3><ul>"+
       t.features.map(function(f){return "<li>"+f+"</li>";}).join("")+"</ul></div>";
   }).join("") + (stale?"<p class='muted'>STALE — saved copy, saved at "+new Date(at).toISOString()+". Prices may be out of date.</p>":"");
 }
 async function signup(){
   try{
     var j=await TapOutbox.sendOrQueue("signup", "/api/public/signup", {name: v("suName").trim(), email: v("suEmail").trim(),
-      password: v("suPw"), trial: document.getElementById("suTrial").checked}, token);
+      password: v("suPw")}, token);
     token=j.token; principal=j.principal;
     localStorage.setItem("tap_token", token); localStorage.setItem("tap_principal", principal);
-    document.getElementById("suOut").textContent="Account created: "+j.artist_id+" ("+j.email+"). Your artist ID is "+j.artist_id+" — keep it; you sign in with it. Trial: "+JSON.stringify(j.trial);
+    document.getElementById("suOut").textContent="Account created: "+j.artist_id+" ("+j.email+"). Your artist ID is "+j.artist_id+" — keep it; you sign in with it. First month on a monthly plan is half off.";
     setOut("Welcome, "+j.artist_id+". Your account is on Try (free).");
     var w=document.getElementById("who"); if(w) w.textContent="Signed in as "+principal;
   }catch(e){ document.getElementById("suOut").textContent=(e.queued ? "Saved offline — PENDING. " : "Error: ")+hintFor(e.message); }
-}
-async function claimTrial(){
-  try{
-    var j=await TapOutbox.sendOrQueue("trial.claim", "/api/public/trial/claim", {email: v("trialEmail").trim()}, token);
-    document.getElementById("trialOut").textContent="Trial claimed for "+j.email+" — 7 days of Full Label, one time per email, ever.";
-  }catch(e){ document.getElementById("trialOut").textContent=(e.queued ? "Saved offline — PENDING. " : "Error: ")+hintFor(e.message); }
 }
 async function startCheckout(){
   try{
     var j=await TapOutbox.sendOrQueue("stripe.checkout", "/api/public/checkout", {kind: "subscription", artist_id: v("payArtist").trim(),
       tier: v("payTier"), yearly: v("payYearly")==="true", "public": true}, token);
-    document.getElementById("payOut").textContent="Checkout ready ("+j.mode+", $"+(j.amount_cents/100).toFixed(2)+"). Opening secure checkout…";
+    document.getElementById("payOut").textContent="Checkout ready ("+j.mode+", $"+(j.amount_cents/100).toFixed(2)+(j.first_month?" — first month half off":"")+"). Opening secure checkout…";
     if(j.checkout_url) window.location.href=j.checkout_url;
     else document.getElementById("payOut").textContent="Checkout created but Stripe returned no URL. Session: "+j.session_id;
   }catch(e){ document.getElementById("payOut").textContent=(e.queued ? "Saved offline — PENDING, not paid. " : "Error: ")+hintFor(e.message); }

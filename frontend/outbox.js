@@ -22,7 +22,7 @@
    - The queue lives in this browser's localStorage. Clearing
      browser data or switching phones loses it.
 
-   Kinds (must match outbox.py KINDS): signup, trial.claim,
+   Kinds (must match outbox.py KINDS): signup,
    booking.offer, merch.order, discover.connect, task.add,
    call.schedule, stripe.checkout, stripe.confirm,
    booking.collect / merch.clear / booking.pay-cut (money — always
@@ -32,7 +32,6 @@ var TapOutbox = (function () {
   var KEY = "tap_outbox_v1";
   var KINDS = {
     "signup": {label: "Create artist account", payment: false},
-    "trial.claim": {label: "Claim 7-day free trial", payment: false},
     "booking.offer": {label: "Offer booking", payment: false},
     "merch.order": {label: "Order merch", payment: false},
     "discover.connect": {label: "Request connection (Discover)", payment: false},

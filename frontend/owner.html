@@ -25,7 +25,7 @@
 
 <section id="view-owner" class="view" style="display:none">
 <div class="card"><h2>Owner — overview</h2>
-<p class="muted">Owner only. Store, Stripe, receipts, and trials at a glance.</p>
+<p class="muted">Owner only. Store, Stripe, and receipts at a glance.</p>
 <button class="btn" onclick="loadOwnerOverview()">Load overview</button>
 <pre id="ownerInfo"></pre></div>
 <div class="card"><h2>Problems — things AVA spotted</h2>
@@ -41,7 +41,7 @@
 <p class="muted">Create a Checkout Session for a tier, a completed booking, or a confirmed merch order, then confirm it once Stripe reports it paid. A paid booking/merch payment is recorded through the same 11VT receipt path as any cleared money. A paid subscription sets the tier (flat software price, not a commission — no 11VT split).</p>
 <label>Kind <select id="ckKind"><option value="subscription">subscription (tier)</option><option value="booking">booking</option><option value="merch">merch order</option></select></label>
 <label>Artist ID <input id="ckArtist"></label>
-<label>Tier <select id="ckTier"><option value="starter">Starter $19/mo · $190/yr</option><option value="pro">Pro $49/mo · $490/yr</option><option value="full_label">Full Label $129/mo · $1,290/yr</option></select></label>
+<label>Tier <select id="ckTier"><option value="starter">Starter $9.50 first month, then $19/mo · $190/yr</option><option value="pro">Pro $24.50 first month, then $49/mo · $490/yr</option><option value="full_label">Full Label $64.50 first month, then $129/mo · $1,290/yr</option></select></label>
 <label>Yearly billing <select id="ckYearly"><option value="false">Monthly</option><option value="true">Yearly</option></select></label>
 <label>Booking ID (booking kind) <input id="ckBooking" placeholder="booking-0001"></label>
 <label>Order ID (merch kind) <input id="ckOrder" placeholder="order-0001"></label>
