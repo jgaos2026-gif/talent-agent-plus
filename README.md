@@ -22,8 +22,8 @@ calls (log only, not live telephony), 11VT calculator, and Discover
 connection requests).
 
 Money rules are the engine's, unchanged: cleared-only splits with
-the real 11VT, cuts out of V8 only, no bank movement, Stripe
-NOT_CONNECTED, no live distributor, no live social post.
+the real 11VT, cuts out of V8 only, no bank movement, Stripe live
+(Checkout via the adapter), no live distributor, no live social post.
 
 ## Stripe (v1.1)
 
@@ -120,7 +120,7 @@ bypass around John's approval.
 ~/workspace/venv-pytest/bin/pytest -q
 ```
 
-168 tests, all passing (Nov 16, 2026). Covers: the full journey
+226 tests, all passing (Nov 16, 2026). Covers: the full journey
 plus negatives — unauthenticated booking refused, double collect
 refused, wrong-amount clear refused, over-cap campaign spend
 refused, uncleared calculator refused, cut over V8 refused.
@@ -147,10 +147,11 @@ and every refusal kind incl. TAP's money kinds, owner-only
 - Single-process, in-memory v1. Restarting the server clears all
   data and sessions. A public multi-user release needs a real
   database with transactions first.
-- No real charge has cleared end-to-end yet: that is proven only
-  by a real payment after deploy, not by these tests. Do not call
-  the app "live-proven" until then. These builds are testable
-  demos — mock Stripe in tests, real Stripe only after deploy.
+- Stripe live keys are connected (Nov 16, 2026) and the live account
+  is the jgaos2026 account — but no real charge has cleared end-to-end
+  yet: that is proven only by a real payment after deploy, not by
+  these tests. Do not call the app "live-proven" until then. Tests
+  mock Stripe; real Stripe only through the live keys.
 - Tokens live in browser localStorage in v1. A packaged phone app
   must move them to platform secure storage.
 - This zip is NOT an APK/AAB and is NOT on the Play Store. The

@@ -45,8 +45,8 @@ KNOWN_PROCESSORS = ("stripe", "shop_pay", "paypal")
 class PaymentConnections:
     def __init__(self):
         self._registry: dict[str, dict] = {
-            "stripe": {"status": "NOT_CONNECTED", "email_on_file": "Jaysgraphicarts@gmail.com",
-                       "note": "OAuth not completed in evidence; site form ownership unverified."},
+            "stripe": {"status": "NOT_CONNECTED", "email_on_file": "jgaos2026@gmail.com",
+                       "note": "Stripe Checkout via the adapter (env keys); status is driven by the adapter — see combined.payment_status()."},
             "shop_pay": {"status": "NOT_CONNECTED", "email_on_file": "",
                          "note": "No wallet connection configured in this app."},
             "paypal": {"status": "BLOCKED_BY_OWNER_DECISION", "email_on_file": "",
