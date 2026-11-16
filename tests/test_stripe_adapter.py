@@ -61,10 +61,14 @@ class TestModeDetection(unittest.TestCase):
         self.assertEqual(detect_mode(""), "not_connected")
         self.assertEqual(detect_mode("sk_live_abc"), "live")
         self.assertEqual(detect_mode("sk_test_abc"), "test")
+        self.assertEqual(detect_mode("rk_live_abc"), "live")
+        self.assertEqual(detect_mode("rk_test_abc"), "test")
         self.assertEqual(detect_mode("sk_something_else"), "not_connected")
         self.assertEqual(StripeAdapter().mode, "not_connected")
         self.assertEqual(StripeAdapter(secret_key="sk_live_x").mode, "live")
         self.assertEqual(StripeAdapter(secret_key="sk_test_x").mode, "test")
+        self.assertEqual(StripeAdapter(secret_key="rk_live_x").mode, "live")
+        self.assertEqual(StripeAdapter(secret_key="rk_test_x").mode, "test")
 
     def test_from_env(self):
         ad = StripeAdapter.from_env({"STRIPE_SECRET_KEY": "sk_live_x",
