@@ -57,7 +57,7 @@ When an action cannot reach the server it is queued in the browser
 (localStorage) with an idempotency key, shown as PENDING with a
 count + list on both the public and owner sides, and replayed
 automatically to `POST /api/outbox/sync` when connectivity returns
-(`online` event + next load). Queued: artist signup, trial claim,
+(`online` event + next load). Queued: artist signup,
 booking offers, merch orders, Discover connection requests, tasks,
 call scheduling, Stripe checkout/confirm. Clearing money (collect,
 merch clear, pay-cut) is NEVER auto-applied from the queue — it
@@ -109,10 +109,33 @@ a GOVERNANCE entry when reachable.
 recorded:** move money (`booking.collect`, `merch.clear`,
 `booking.pay-cut`), record a payment, change any price/tier/
 discount, sign anything, approve or release a release, cancel a
-booking, claim a trial, edit code/files/config at runtime, or touch
+booking, edit code/files/config at runtime, or touch
 the owner's room. "When you can't" means AVA is the fallback
 operator when Rumi is unavailable or lacks the access — NOT a
 bypass around John's approval.
+
+## Pricing — first month half off (2026-11-16)
+
+No free trial any more (John's rule: "No more free trial 1st month
+half off"). The first month on a monthly plan is half off: Starter
+$9.50, Pro $24.50, Full Label $64.50 — then the full monthly price
+($19 / $49 / $129). Yearly prices are unchanged ($190 / $490 /
+$1,290). The half-off is a real Stripe coupon
+(`first_month_half_off`, 50% off, once, created idempotently by
+`stripe_adapter.py`), so the customer actually pays half for the
+first month and the subscription still recurs at full price.
+Yearly checkouts take no coupon and charge the full yearly price.
+Monthly checkout + confirm/webhook recording live in `server.py`
+only: `combined.py` is held by an in-flight push and does not know
+about first-month pricing yet, so the server records a paid
+first-month session through a clearly-commented bridge there
+until `combined.py` gains first-month support. Removing the trial
+also removed the trial endpoints (`/api/public/trial/claim` and
+`/api/trial/claim` are unknown routes now), the `trial.claim`
+outbox kind, and the trial claim path in the Supabase adapter;
+`supabase/migrations/003_remove_trial.sql` drops `tap.trials`,
+`tap.claim_trial`, and `public.tap_claim_trial` — added, not
+applied; applying it is a Supabase-dashboard step (John's).
 
 ## Tests
 
@@ -120,7 +143,7 @@ bypass around John's approval.
 ~/workspace/venv-pytest/bin/pytest -q
 ```
 
-226 tests, all passing (Nov 16, 2026). Covers: the full journey
+251 tests, all passing (Nov 16, 2026). Covers: the full journey
 plus negatives — unauthenticated booking refused, double collect
 refused, wrong-amount clear refused, over-cap campaign spend
 refused, uncleared calculator refused, cut over V8 refused.
@@ -133,7 +156,7 @@ sync on reconnect, no double-apply, stale marking, money queued
 offline is never auto-applied; `tests/test_upgrade.py`: canonical
 tier prices, 11VT rates and exact sums, Stripe env refresh,
 webhook verification, per-booking BCT verification incl.
-tampered-head detection, one trial per email ever, public page
+tampered-head detection, trial endpoints gone (404), public page
 prices with no owner route or BCT content), plus the v1.1 braid
 suite (`tests/test_ava_braid.py`: canonical hash byte-for-byte
 against hand-written JSON, six-layer gate refusals per layer,

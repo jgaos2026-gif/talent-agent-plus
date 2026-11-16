@@ -39,9 +39,7 @@
 <h2>Plans — flat price, not a commission</h2>
 <p class="muted">One flat software price. Human approval gates stay ON at every tier. Data integrity and security are free at every tier, including Try.</p>
 <div id="tiers">Loading plans…</div>
-<p><strong>Try it free for 7 days</strong> — full-label access for a week, one time per email, ever. After the week you drop back to your plan. <button class="btn2" onclick="claimTrial()">Claim your 7-day free trial</button></p>
-<label>Your email for the trial <input id="trialEmail" type="email" placeholder="you@example.com"></label>
-<pre id="trialOut"></pre>
+<p><strong>First month half off</strong> — your first month on a monthly plan costs half price: Starter $9.50, Pro $24.50, Full Label $64.50. After that the full monthly price applies. Yearly prices are unchanged.</p>
 </section>
 
 <section class="card">
@@ -56,7 +54,6 @@
 <label>Your name <input id="suName" placeholder="Your stage name"></label>
 <label>Email <input id="suEmail" type="email" placeholder="you@example.com"></label>
 <label>Password (8+ characters) <input id="suPw" type="password"></label>
-<label><input type="checkbox" id="suTrial" style="width:auto"> Start my 7-day free trial with this account</label>
 <button class="btn" onclick="signup()">Create account — free</button>
 <pre id="suOut"></pre>
 </section>
@@ -65,7 +62,7 @@
 <h2>Pay for a plan — secure checkout</h2>
 <p class="muted">Already have an account? Enter your artist ID, pick a plan, and pay with Stripe Checkout. Your tier is set the moment payment is confirmed.</p>
 <label>Artist ID <input id="payArtist" placeholder="artist-0001"></label>
-<label>Plan <select id="payTier"><option value="starter">Starter — $19/mo · $190/yr</option><option value="pro">Pro — $49/mo · $490/yr</option><option value="full_label">Full Label — $129/mo · $1,290/yr</option></select></label>
+<label>Plan <select id="payTier"><option value="starter">Starter — $9.50 first month, then $19/mo · $190/yr</option><option value="pro">Pro — $24.50 first month, then $49/mo · $490/yr</option><option value="full_label">Full Label — $64.50 first month, then $129/mo · $1,290/yr</option></select></label>
 <label>Billing <select id="payYearly"><option value="false">Monthly</option><option value="true">Yearly (save two months)</option></select></label>
 <button class="btn" onclick="startCheckout()">Go to secure checkout</button>
 <pre id="payOut"></pre>

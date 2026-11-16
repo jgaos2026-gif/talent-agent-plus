@@ -3,7 +3,7 @@
 Verifies the canonical numbers (tiers, 11VT), the version bump, the
 Stripe adapter's call-time env refresh + webhook verification, the
 Supabase unconfigured fallback, the per-booking BCT proof, the
-one-trial-per-email rule, and that the public sales page carries
+no-free-trial rule, and that the public sales page carries
 prices but no owner route and no BCT content. Fake keys only,
 mocked Stripe, no network.
 """
@@ -192,19 +192,19 @@ class TestUpgrade(unittest.TestCase):
         s, _ = call(self.base, "/api/owner/bct-proof")
         self.assertEqual(s, 400)
 
-    def test_trial_is_one_time_per_email_ever(self):
-        s, r1 = call(self.base, "/api/public/trial/claim",
-                     {"email": "once-upgrade@example.com"})
-        self.assertEqual(s, 200, r1)
-        s, r2 = call(self.base, "/api/public/trial/claim",
-                     {"email": "once-upgrade@example.com"})
-        self.assertEqual(s, 400)
-        self.assertIn("already claimed", r2["error"].lower())
+    def test_trial_endpoints_are_gone(self):
+        # The free trial was removed 2026-11-16: both trial routes
+        # are unknown routes (404), not disabled endpoints.
+        for path in ("/api/public/trial/claim", "/api/trial/claim"):
+            s, r = call(self.base, path,
+                        {"email": "once-upgrade@example.com"})
+            self.assertEqual(s, 404, (path, r))
 
     def test_public_sales_page_has_prices_but_no_owner_or_bct(self):
         s, body = call(self.base, "/")
         self.assertEqual(s, 200)
-        for text in ("$19", "$190", "$49", "$490", "$129", "$1,290", "7-day"):
+        for text in ("$19", "$190", "$49", "$490", "$129", "$1,290",
+                     "First month half off", "$9.50", "$24.50", "$64.50"):
             self.assertIn(text, body)
         self.assertNotIn("owner-access-7f3a9c2e1b8d", body)
         self.assertNotIn("chain_head", body)

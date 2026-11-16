@@ -7,7 +7,7 @@ no network, no real charges).
 
 What is asserted here — and what is NOT:
 - Replaying an idempotency key returns the original result and
-  applies nothing twice (booking offer, merch order, trial claim,
+  applies nothing twice (booking offer, merch order,
   Stripe confirm with a mocked adapter).
 - A queued booking / merch order syncs once; the same batch replayed
   syncs nothing new (idempotent_replay).
@@ -80,6 +80,9 @@ class FakeStripe:
 
     def http_post(self, path, fields):
         self.posts.append((path, dict(fields)))
+        if path == "/coupons":
+            return {"id": fields["id"], "percent_off": int(fields["percent_off"]),
+                    "duration": fields["duration"]}
         if path == "/checkout/sessions":
             sid = "cs_test_%04d" % (len(self.posts))
             session = {"id": sid, "url": "https://checkout.stripe.test/pay/" + sid,
@@ -87,6 +90,8 @@ class FakeStripe:
                        "amount_total": int(fields["line_items[0][price_data][unit_amount]"]),
                        "metadata": {k[9:-1]: v for k, v in fields.items()
                                     if k.startswith("metadata[")}}
+            if fields.get("discounts[0][coupon]"):
+                session["discounts"] = [{"coupon": fields["discounts[0][coupon]"]}]
             self.sessions[sid] = session
             return dict(session)
         raise AssertionError("unexpected Stripe POST " + path)
@@ -121,9 +126,17 @@ class TestOutboxModule(unittest.TestCase):
         self.assertIn("never paid", p["note"])
 
     def test_classify_safe_kinds_are_auto_retry(self):
-        for kind in ("signup", "trial.claim", "booking.offer",
+        for kind in ("signup", "booking.offer",
                      "merch.order", "discover.connect", "task.add"):
             self.assertTrue(classify(kind)["auto_retry"], kind)
+
+    def test_trial_claim_is_unknown_never_auto_applied(self):
+        # The free trial was removed 2026-11-16: "trial.claim" is
+        # no longer a known outbox kind — it goes to owner review,
+        # never auto-applied.
+        p = classify("trial.claim")
+        self.assertFalse(p["auto_retry"])
+        self.assertIn("Unknown action kind", p["review_reason"])
 
     def test_classify_unknown_kind_is_never_auto_applied(self):
         p = classify("something.made.up")
@@ -267,17 +280,17 @@ class TestOutboxServer(unittest.TestCase):
         prod = [p for p in shop if p["product_id"] == self.product][0]
         self.assertEqual(prod["stock"], 9)
 
-    def test_sync_trial_claim_replays_instead_of_a_second_trial(self):
+    def test_sync_trial_claim_goes_to_review_not_to_the_engine(self):
+        # The free trial was removed 2026-11-16: a queued
+        # "trial.claim" is an unknown kind now — needs-review, never
+        # applied, and no trial exists to claim.
         key = new_idempotency_key()
         items = [{"idempotency_key": key, "kind": "trial.claim",
                   "path": "/api/public/trial/claim",
                   "body": {"email": "trial-outbox@example.com"}}]
         s, r1 = call(self.base, "/api/outbox/sync", {"items": items})
         self.assertEqual(s, 200, r1)
-        self.assertEqual(r1["results"][0]["status"], "synced")
-        s, r2 = call(self.base, "/api/outbox/sync", {"items": items})
-        self.assertEqual(r2["results"][0]["status"], "synced")
-        self.assertTrue(r2["results"][0]["idempotent_replay"])
+        self.assertEqual(r1["results"][0]["status"], "needs-review")
 
     def test_collect_queued_offline_is_never_auto_applied(self):
         # Book, approve, confirm, complete — then queue the collect.

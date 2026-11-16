@@ -30,8 +30,9 @@ Money rules, unchanged from the engine:
   the engine checks.
 
 Public / owner split:
-- "/" is the public sales site: hero, prices, create account, trial,
-  Discover. It has NO owner login and NO link to the owner portal.
+- "/" is the public sales site: hero, prices, create account,
+  first-month half-off offer, Discover. It has NO owner login and
+  NO link to the owner portal.
 - The working app (owner + artist dashboard, BCT proof, 11VT, AVA
   notes) lives ONLY at the hidden owner-portal route below — no link
   from any public page points to it. The route is obscurity, not
@@ -51,9 +52,11 @@ Limits, stated so they cannot drift:
 - Supabase mode: when SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are set
   in the environment, the server uses the Supabase project as its durable
   store (supabase_store.py, stdlib PostgREST, service-role key held by
-  the server only). Trial claims go through tap.claim_trial() so
-  one-time-ever holds across restarts; money/state changes go through
-  the security-definer functions. If Supabase is unset or unreachable
+  the server only). Money/state changes go through the
+  security-definer functions. (The free trial was removed 2026-11-16;
+  migration 003_remove_trial.sql drops the trial objects — it is
+  added, not applied; applying it is a Supabase-dashboard step.)
+  If Supabase is unset or unreachable
   at startup, the server runs in-memory exactly as before and says so
   on /api/health ("store": "in-memory"). The runtime engine still holds
   live state in memory in v1 — the adapter is the durable-store client,
@@ -81,7 +84,7 @@ sys.path.insert(0, HERE)
 from combined import TalentAgentPlusComplete  # noqa: E402
 from talent_agent_plus import AgentError, split_cleared, OWNER  # noqa: E402
 from secure_agent import AuthError  # noqa: E402
-from supabase_store import SupabaseStore, SupabaseError, TrialAlreadyClaimed  # noqa: E402
+from supabase_store import SupabaseStore, SupabaseError  # noqa: E402
 import outbox as outbox_mod  # noqa: E402
 from ava_braid import AvaBraid, AVA_FINGERPRINT  # noqa: E402
 from ava_authority import (AvaAuthority, ALLOWED as AVA_ALLOWED,  # noqa: E402
@@ -132,30 +135,28 @@ BRAID.initialize()
 def _ava_opportunity_eligibility(kind, target, payload):
     """Eligibility resolver for AVA opportunity.post (John's TAP
     flow step 3, 2026-11-16). Read-only: reads the artist's stored
-    tier and live-trial state from the core, never writes. Returns
-    (eligible, detail). Eligible = effective tier is a paid tier
-    (starter / pro / full_label); a live trial counts as Full Label
-    while it runs. Try/free with no live trial is never eligible.
-    Unknown artist -> not eligible (fail closed)."""
+    tier from the core, never writes. Returns (eligible, detail).
+    Eligible = tier is a paid tier (starter / pro / full_label).
+    Try/free is never eligible. Unknown artist -> not eligible
+    (fail closed). (The free trial was removed 2026-11-16, so
+    eligibility is tier-only — no trial state any more.)"""
     payload = payload or {}
     artist_id = payload.get("artist_id") or target or ""
     artist = APP.core.artists.get(artist_id)
     if artist is None:
         return False, {"artist_id": artist_id, "tier": None,
-                       "effective_tier": None, "trial_active": False,
+                       "effective_tier": None,
                        "reason": "unknown artist %r" % (artist_id,)}
     tier = APP.core.effective_tier(artist_id)
-    trial = bool(artist.email and APP.core.trial_active(artist.email))
     eligible = tier in ("starter", "pro", "full_label")
     if eligible:
-        reason = ("artist %s is subscribed: effective tier %s%s"
-                  % (artist_id, tier,
-                     " (live trial)" if trial else ""))
+        reason = ("artist %s is subscribed: effective tier %s"
+                  % (artist_id, tier))
     else:
-        reason = ("artist %s is on Try/free with no live trial — AVA "
+        reason = ("artist %s is on Try/free — AVA "
                   "posts leads only for subscribed artists" % (artist_id,))
     return eligible, {"artist_id": artist_id, "tier": artist.tier,
-                      "effective_tier": tier, "trial_active": trial,
+                      "effective_tier": tier,
                       "reason": reason}
 
 
@@ -217,6 +218,8 @@ def _ava_chat_facts():
     offerings = []
     for t in _all_tiers():
         price = t["monthly"]
+        if t.get("first_month_cents"):
+            price += " (%s first month, half off)" % t["first_month"]
         if t["yearly"] != "FREE":
             price += " / " + t["yearly"] + " yearly"
         feats = "; ".join((t["features"] or [])[:3])
@@ -255,10 +258,13 @@ def _ava_chat_facts():
                   "that is stated plainly. What you can check today is "
                   "the ledger, the test suite, and the live Stripe "
                   "checkout."),
-        "trial": ("The trial is 7 days of Full Label, one time per "
-                  "email, ever. No card up front; after the week you "
-                  "drop back to your plan. Claim it from the trial box "
-                  "on this page."),
+        "first_month": ("There is no free trial any more. The first "
+                        "month on a monthly plan is half off: "
+                        + "; ".join(
+                            "%s %s first month, then %s/month"
+                            % (t["name"], t["first_month"], t["monthly"])
+                            for t in _all_tiers() if t["tier"] != "try")
+                        + ". Yearly prices are unchanged."),
         "discounts": ("Artists on a paid plan get JGA design work "
                       "cheaper: Starter 30% off (code ARTIST30), Pro "
                       "40% off (code ARTIST40), Full Label 50% off "
@@ -285,12 +291,6 @@ def _ava_chat_answer(message):
     Records by the authority. Raises ValueError for an empty or
     overlong message (the handler turns it into a 400)."""
     return AvaChat(AUTHORITY, BRAID, _ava_chat_facts()).answer(message)
-
-# In-memory trial claims, used ONLY when Supabase is not live.
-# Process-local: does NOT survive a restart (the v1 limit the Supabase
-# wiring removes — tap.claim_trial() is the durable record).
-TRIAL_CLAIMS: set = set()
-
 
 def _parse_cents(value, name):
     """Forgiving whole-cents parser for money fields: accepts an
@@ -403,18 +403,10 @@ class Handler(BaseHTTPRequestHandler):
         if kind == "signup":
             artist = APP.public_signup(b.get("name", ""), b.get("email", ""),
                                        b.get("password", ""))
-            trial = None
-            if b.get("trial") is True:
-                trial = self._claim_trial_public(artist.email, artist.artist_id)
             token = APP.login_artist(artist.artist_id, b["password"])
             return {"ok": True, "artist_id": artist.artist_id,
                     "email": artist.email, "tier": artist.tier,
-                    "token": token, "principal": artist.artist_id,
-                    "trial": trial}
-        if kind == "trial.claim":
-            return {"ok": True,
-                    **self._claim_trial_public((b.get("email") or ""),
-                                               b.get("artist_id"))}
+                    "token": token, "principal": artist.artist_id}
         if kind == "booking.offer":
             return APP.offer_booking(tok, b["artist_id"], b["opp_id"])
         if kind == "merch.order":
@@ -434,12 +426,21 @@ class Handler(BaseHTTPRequestHandler):
             # nothing is marked paid here — payment becomes real only
             # when Stripe reports it paid and stripe.confirm records it.
             # Public sales checkouts (no sign-in) use the public path.
+            # Monthly subscriptions go through the first-month
+            # half-off path (server helper); yearly and booking/merch
+            # keep the combined path.
             if b.get("public") is True:
-                out = APP.create_public_subscription_checkout(
+                out = self._create_subscription_checkout(
                     artist_id=b.get("artist_id"), tier=b.get("tier"),
                     yearly=bool(b.get("yearly")),
                     success_url=b.get("success_url", ""),
-                    cancel_url=b.get("cancel_url", ""))
+                    cancel_url=b.get("cancel_url", ""), public=True)
+            elif b.get("checkout_kind", "subscription") == "subscription":
+                out = self._create_subscription_checkout(
+                    artist_id=b.get("artist_id"), tier=b.get("tier"),
+                    yearly=bool(b.get("yearly")),
+                    success_url=b.get("success_url", ""),
+                    cancel_url=b.get("cancel_url", ""), token=tok)
             else:
                 out = APP.create_stripe_checkout(
                     tok, kind=b.get("checkout_kind", "subscription"),
@@ -461,9 +462,11 @@ class Handler(BaseHTTPRequestHandler):
         after reconnect. Per-item result: synced / failed (kept in the
         queue, error shown) / needs-review (kept for the owner, never
         auto-applied). Nothing is silently dropped. Public kinds
-        (signup, trial.claim, discover.connect) need no session — those
+        (signup, discover.connect) need no session — those
         endpoints are public already; every other kind needs a valid
-        session for that item, or the item fails with 'sign in again'."""
+        session for that item, or the item fails with 'sign in again'.
+        Public kinds are signup and discover.connect (there is no
+        trial kind any more — the free trial was removed 2026-11-16)."""
         results = []
         for item in (body.get("items") or []):
             if not isinstance(item, dict):
@@ -485,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
                              or policy.get("note", "")})
                 results.append(base)
                 continue
-            if kind not in ("signup", "trial.claim", "discover.connect"):
+            if kind not in ("signup", "discover.connect"):
                 try:
                     self._require_token_or_raise()
                 except Exception as e:
@@ -771,42 +774,30 @@ class Handler(BaseHTTPRequestHandler):
                                          "artist ID and password instead of "
                                          "creating a second account")
                     raise
-                trial = None
-                if body.get("trial") is True:
-                    trial = self._claim_trial_public(artist.email, artist.artist_id)
                 token = APP.login_artist(artist.artist_id, body["password"])
                 result = {"ok": True, "artist_id": artist.artist_id,
                           "email": artist.email, "tier": artist.tier,
                           "token": token, "principal": artist.artist_id,
-                          "trial": trial,
                           "note": "Try tier. Upgrade with a paid checkout; "
-                                  "the tier is set only after Stripe confirms payment."}
+                                  "the tier is set only after Stripe confirms payment. "
+                                  "The first month on a monthly plan is half off."}
                 self._replay_put("signup", tok, key, result)
                 return self._send(200, result)
-            if path == "/api/public/trial/claim":
-                email = (body.get("email") or "").strip().lower()
-                try:
-                    return self._send(200, {"ok": True,
-                                            **self._claim_trial_public(email, body.get("artist_id"))})
-                except AgentError as e:
-                    if "already claimed" in str(e):
-                        raise AgentError(str(e) + " — sign in to your "
-                                         "existing account, or pick a paid "
-                                         "plan instead")
-                    raise
             if path == "/api/public/checkout":
                 # Public sales checkout: subscription only, for an existing
                 # artist account. Booking/merch checkouts need a session
                 # (see /api/stripe/checkout). Graceful when unconfigured.
+                # Monthly subscriptions go through the first-month
+                # half-off path; yearly keeps the combined path.
                 if body.get("kind", "subscription") != "subscription":
                     raise AgentError("public checkout is for tier subscriptions only; "
                                      "sign in for booking or merch payments")
                 try:
-                    return self._send(200, APP.create_public_subscription_checkout(
+                    return self._send(200, self._create_subscription_checkout(
                         artist_id=body["artist_id"], tier=body["tier"],
                         yearly=bool(body.get("yearly")),
                         success_url=body.get("success_url", ""),
-                        cancel_url=body.get("cancel_url", "")))
+                        cancel_url=body.get("cancel_url", ""), public=True))
                 except Exception as e:
                     AUTHORITY.report_problem(
                         "payment", body.get("artist_id") or "public-checkout",
@@ -816,8 +807,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise
             if path == "/api/stripe/checkout":
                 try:
+                    kind = body.get("kind", "subscription")
+                    if kind == "subscription":
+                        return self._send(200, self._create_subscription_checkout(
+                            artist_id=body.get("artist_id"), tier=body.get("tier"),
+                            yearly=bool(body.get("yearly")),
+                            success_url=body.get("success_url", ""),
+                            cancel_url=body.get("cancel_url", ""), token=tok))
                     return self._send(200, APP.create_stripe_checkout(
-                        tok, kind=body.get("kind", "subscription"),
+                        tok, kind=kind,
                         artist_id=body.get("artist_id"), tier=body.get("tier"),
                         yearly=bool(body.get("yearly")),
                         booking_id=body.get("booking_id"), order_id=body.get("order_id"),
@@ -836,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
                 if hit is not None:
                     return self._send(200, hit)
                 try:
-                    out = APP.record_stripe_payment(tok, body["session_id"])
+                    out = self._confirm_stripe_session(tok, body["session_id"])
                 except Exception as e:
                     AUTHORITY.report_problem(
                         "payment", body.get("session_id") or "stripe-confirm",
@@ -987,36 +985,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/expenses":
                 return self._send(200, APP.add_expense(tok, body["artist_id"], body.get("category", ""),
                                                        _parse_cents(body.get("amount_cents", 0), "expense"), body.get("note", "")))
-            if path == "/api/trial/claim":
-                # Owner only. Durable when Supabase is live (tap.claim_trial);
-                # process-local claim set when in-memory (does not survive
-                # a restart — the v1 limit the Supabase wiring removes).
-                if APP.secure._require(tok) != OWNER:
-                    raise AuthError("only the owner can claim a trial")
-                email = (body.get("email") or "").strip().lower()
-                if "@" not in email:
-                    raise AgentError("a real email is required to claim a trial")
-                if STORE.enabled:
-                    try:
-                        claimed = STORE.claim_trial(email, body.get("artist_id"))
-                    except TrialAlreadyClaimed as e:
-                        raise AgentError(str(e))
-                    except SupabaseError as e:
-                        raise AgentError("Supabase trial claim failed: " + str(e))
-                    return self._send(200, {"ok": True, "store": STORE_MODE, **claimed})
-                if email in TRIAL_CLAIMS:
-                    raise AgentError("trial already claimed for %s — one trial per email, ever" % email)
-                TRIAL_CLAIMS.add(email)
-                return self._send(200, {"ok": True, "store": STORE_MODE, "email": email,
-                                        "artist_id": body.get("artist_id"), "trial": "claimed",
-                                        "note": "in-memory claim — does not survive a restart"})
             return self._send(404, {"error": "unknown route"})
         except (AgentError, AuthError, KeyError, ValueError, TypeError) as e:
             self._send(400, {"error": str(e)})
         except Exception as e:
             self._send(500, {"error": type(e).__name__ + ": " + str(e)})
 
-    # -- Stripe webhook / durable trial + payment recording ------------
+    # -- Stripe webhook / payment recording -------------------------------
     def _stripe_webhook(self):
         """POST /api/stripe/webhook — Stripe server-to-server events.
         Fail closed: no webhook secret configured, or a bad signature,
@@ -1047,7 +1022,17 @@ class Handler(BaseHTTPRequestHandler):
             event = json.loads(raw.decode())
             if event.get("type") == "checkout.session.completed":
                 session = event.get("data", {}).get("object", {})
-                out = APP.record_stripe_webhook(session)
+                if (session.get("metadata") or {}).get("first_month") == "true":
+                    # First-month half-off session: combined.py's
+                    # _record_paid_session refuses a half payment (it
+                    # expects the full tier price), so record it here
+                    # through the first-month bridge (see below).
+                    if not APP.stripe.session_paid(session):
+                        raise AgentError("Stripe session %s is not paid; "
+                                         "nothing is recorded" % session.get("id"))
+                    out = self._record_first_month_paid(session, OWNER)
+                else:
+                    out = APP.record_stripe_webhook(session)
                 out["supabase_record"] = self._record_cleared_supabase(out)
                 return self._send(200, {"ok": True, "received": True, **out})
             return self._send(200, {"ok": True, "received": True,
@@ -1067,34 +1052,155 @@ class Handler(BaseHTTPRequestHandler):
                 detail=type(e).__name__ + ": " + str(e))
             return self._send(500, {"error": type(e).__name__ + ": " + str(e)})
 
-    def _claim_trial_public(self, email: str, artist_id=None) -> dict:
-        """Claim the 7-day trial for an email (public self-service).
-        Durable via Supabase when live, else the in-memory core claim.
-        One time per email, ever — a second claim is refused."""
-        email = (email or "").strip().lower()
-        if "@" not in email:
-            raise AgentError("a real email is required to claim a trial")
-        if STORE.enabled:
-            try:
-                claimed = STORE.claim_trial(email, artist_id)
-                # Mirror the claim in-memory too, so the trial takes
-                # effect on the live engine (effective_tier reads the
-                # core claim); a duplicate here just means it is already
-                # recorded, which is fine.
-                try:
-                    APP.core.claim_trial(email)
-                except AgentError:
-                    pass
-                return {"ok": True, "store": STORE_MODE, **claimed}
-            except TrialAlreadyClaimed as e:
-                raise AgentError(str(e))
-            except SupabaseError:
-                # Durable claim unavailable (e.g. no Supabase artist row
-                # yet): fall through to the in-memory core claim rather
-                # than refusing a legitimate first trial.
-                pass
-        claimed = APP.core.claim_trial(email)
-        return {"ok": True, "store": STORE_MODE, **claimed}
+    # -- first month half off (2026-11-16, John's rule) --------------
+    # A monthly subscription's first month costs half the monthly
+    # price (Starter $9.50, Pro $24.50, Full Label $64.50), charged
+    # through a Stripe coupon ("first_month_half_off", 50% off,
+    # once) so the customer actually pays half and the subscription
+    # still recurs at full price. Yearly checkouts are unchanged
+    # (full price, through the existing combined path).
+    #
+    # These helpers live in server.py ONLY because combined.py is
+    # HELD (an in-flight push owns it — do not edit it): its
+    # create_stripe_checkout / create_public_subscription_checkout
+    # always charge the full tier price, and its _record_paid_session
+    # refuses a half payment. Until combined.py gains first-month
+    # support, this server-side path + bridge is the whole mechanism.
+
+    def _first_month_checkout(self, artist_id, tier, success_url="", cancel_url=""):
+        """Create a monthly subscription Checkout Session at the
+        first-month half-off price, with the coupon applied, directly
+        via APP.stripe. Records the pending checkout with
+        amount_cents = the first-month amount (the amount Stripe
+        will actually charge). Raises AgentError when Stripe is not
+        connected, the artist is unknown, or the tier is free."""
+        from talent_agent_plus import normalize_tier as _nt
+        from talent_agent_plus import first_month_price_cents as _fm
+        from stripe_adapter import FIRST_MONTH_COUPON_ID
+        if artist_id not in APP.core.artists:
+            raise AgentError("unknown artist %r" % artist_id)
+        tier = _nt(tier)
+        amount = _fm(tier)
+        if amount <= 0:
+            raise AgentError("the Try tier is free — no checkout is needed")
+        coupon = APP.stripe.create_coupon()
+        coupon_id = (coupon or {}).get("id") or FIRST_MONTH_COUPON_ID
+        metadata = {"kind": "subscription", "artist_id": artist_id,
+                    "tier": tier, "yearly": "false",
+                    "first_month": "true",
+                    "first_month_cents": str(amount)}
+        session = APP.stripe.create_checkout_session(
+            amount_cents=amount,
+            description="Talent Agent Plus — %s tier (monthly, first month half off)" % tier,
+            success_url=success_url, cancel_url=cancel_url,
+            metadata=metadata, subscription=True, interval="month",
+            coupon_id=coupon_id)
+        record = {"session_id": session.get("id"), "kind": "subscription",
+                  "amount_cents": amount, "mode": APP.stripe.mode,
+                  "metadata": dict(metadata)}
+        with APP._lock:
+            APP._pending_checkouts[session.get("id")] = record
+        return {"checkout_url": session.get("url"), "session_id": session.get("id"),
+                "kind": "subscription", "amount_cents": amount,
+                "mode": APP.stripe.mode,
+                "first_month": True, "first_month_cents": amount,
+                "coupon_id": coupon_id}
+
+    def _create_subscription_checkout(self, *, artist_id, tier, yearly,
+                                      success_url="", cancel_url="",
+                                      token=None, public=False):
+        """One subscription-checkout entry point for the server's own
+        handlers (public, signed-in, and outbox sync). Yearly goes
+        through the existing combined path at full price; monthly
+        goes through the first-month half-off path above. Signed-in
+        callers must be the owner or the artist themselves (the
+        same rule combined.create_stripe_checkout enforces)."""
+        if not public:
+            principal = APP.secure._require(token)
+            if artist_id not in APP.core.artists:
+                raise AgentError("unknown artist %r" % artist_id)
+            if principal != OWNER and principal != artist_id:
+                raise AuthError("may not buy a subscription for another artist")
+        if yearly:
+            if public:
+                return APP.create_public_subscription_checkout(
+                    artist_id=artist_id, tier=tier, yearly=True,
+                    success_url=success_url, cancel_url=cancel_url)
+            return APP.create_stripe_checkout(
+                token, kind="subscription", artist_id=artist_id, tier=tier,
+                yearly=True, success_url=success_url, cancel_url=cancel_url)
+        return self._first_month_checkout(artist_id, tier, success_url, cancel_url)
+
+    def _record_first_month_paid(self, session, actor):
+        """BRIDGE until combined.py gains first-month support
+        (combined.py is HELD — do not edit it): record a PAID
+        first-month-half-off Checkout Session. Same record shape
+        combined.py's subscription branch produces (stripe_session_id,
+        mode, artist_id, tier, amount_cents = first-month amount,
+        stage "subscription", note stating "first month half off"),
+        plus first_month / first_month_cents. Idempotent on the
+        session id via APP._recorded_stripe_sessions. The caller
+        must already have verified the session is paid and that the
+        actor may confirm it."""
+        from talent_agent_plus import first_month_price_cents as _fm
+        session_id = session.get("id")
+        with APP._lock:
+            if session_id in APP._recorded_stripe_sessions:
+                return dict(APP._recorded_stripe_sessions[session_id])
+        metadata = session.get("metadata") or {}
+        pending = APP._pending_checkouts.get(session_id) or {}
+        pmeta = pending.get("metadata") or {}
+        artist_id = metadata.get("artist_id") or pmeta.get("artist_id")
+        tier = metadata.get("tier") or pmeta.get("tier")
+        amount = session.get("amount_total")
+        if amount is None:
+            amount = pending.get("amount_cents")
+        if not isinstance(amount, int) or amount <= 0:
+            raise AgentError("Stripe session %s has no usable paid amount" % session_id)
+        if artist_id not in APP.core.artists:
+            raise AgentError("paid session names an unknown artist %r" % artist_id)
+        expected = _fm(tier)
+        if amount != expected:
+            raise AgentError("Stripe paid %s but the first month of the %s tier costs %s; refused"
+                             % (amount, tier, expected))
+        with APP._lock:
+            APP.core.set_tier(artist_id, tier)
+            out = {"ok": True, "kind": "subscription",
+                   "stripe_session_id": session_id,
+                   "mode": APP.stripe.mode, "receipt": None,
+                   "artist_id": artist_id, "tier": tier,
+                   "amount_cents": amount, "stage": "subscription",
+                   "first_month": True, "first_month_cents": amount,
+                   "note": "First month half off — first month %s, then "
+                           "the full monthly price. Flat software "
+                           "subscription, not a commission — no 11VT split "
+                           "(tiers.py). Tier set to %s." % (amount, tier)}
+            APP._recorded_stripe_sessions[session_id] = dict(out)
+            APP.stripe_payments.append(dict(out))
+        return out
+
+    def _confirm_stripe_session(self, token, session_id):
+        """Confirm a paid Checkout Session (signed-in flow). Same
+        auth rule as combined.record_stripe_payment: the caller must
+        be the owner or the artist the payment belongs to; the
+        session is re-fetched from Stripe, so a client claim alone
+        never records a payment. First-month sessions go through
+        the bridge above; everything else delegates to combined.py
+        untouched."""
+        principal = APP.secure._require(token)
+        session = APP.stripe.retrieve_checkout_session(session_id)
+        metadata = session.get("metadata") or {}
+        pending = APP._pending_checkouts.get(session_id) or {}
+        artist_id = (metadata.get("artist_id")
+                     or pending.get("metadata", {}).get("artist_id"))
+        if principal != OWNER and artist_id and principal != artist_id:
+            raise AuthError("may not confirm another artist's payment")
+        if metadata.get("first_month") == "true":
+            if not APP.stripe.session_paid(session):
+                raise AgentError("Stripe session %s is not paid; nothing is recorded"
+                                 % session.get("id"))
+            return self._record_first_month_paid(session, principal)
+        return APP.record_stripe_payment(token, session_id)
 
     def _record_cleared_supabase(self, recorded: dict) -> dict:
         """Best-effort durable recording of a Stripe-cleared payment in
