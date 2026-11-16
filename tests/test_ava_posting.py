@@ -9,16 +9,18 @@ find_opportunities) plus Discover publish. No parallel leads system.
 What is asserted here — and what is NOT:
 - Authority level (fake applier + fake eligibility resolver):
   paid tier -> applied, Decision Record carries artist, tier,
-  effective_tier, trial_active, opp_id, posted_by "ava"; active
-  trial -> applied; Try/free unsubscribed -> REFUSED and recorded,
-  applier NEVER called; non-`ava` actor -> refused; unknown kind
-  ("opportunity.publish") -> refused; no eligibility resolver wired
-  -> FAILED closed, applier never called; unknown artist -> refused.
+  effective_tier, opp_id, posted_by "ava"; Try/free unsubscribed
+  -> REFUSED and recorded, applier NEVER called; non-`ava` actor
+  -> refused; unknown kind ("opportunity.publish") -> refused; no
+  eligibility resolver wired -> FAILED closed, applier never
+  called; unknown artist -> refused. Eligibility is tier-only
+  (the free trial was removed 2026-11-16 — no trial state).
 - Server level (real server in a thread, no keys, no network):
   subscribed artist (paid tier) -> AVA post applies, the lead shows
   in find_opportunities AND the artist shows on Discover as
-  published by AVA; active-trial artist -> applies; Try/free artist
-  -> refused + recorded, no lead appears; a money-adjacent post
+  published by AVA; Try/free artist -> refused + recorded, no lead
+  appears; a signup asking for a trial is ignored (no trial any
+  more) and the artist stays Try; a money-adjacent post
   (kind "price.change") stays refused.
 NOT covered here: the live Stripe-confirm step that sets the tier
 (the subscription checkout flow is covered by the existing suite);
@@ -42,19 +44,18 @@ from ava_authority import OPPORTUNITY_POST_PAID_TIERS  # noqa: E402
 
 def _paid_resolver(states):
     """Fake eligibility resolver. states: artist_id -> dict with
-    tier / effective_tier / trial_active."""
+    tier / effective_tier. Tier-only: no trial state any more."""
     def resolve(kind, target, payload):
         aid = (payload or {}).get("artist_id") or target or ""
         st = states.get(aid)
         if st is None:
             return False, {"artist_id": aid, "tier": None,
-                           "effective_tier": None, "trial_active": False,
+                           "effective_tier": None,
                            "reason": "unknown artist %r" % (aid,)}
         eff = st.get("effective_tier") or st.get("tier")
         eligible = eff in OPPORTUNITY_POST_PAID_TIERS
         return eligible, {"artist_id": aid, "tier": st.get("tier"),
                           "effective_tier": eff,
-                          "trial_active": bool(st.get("trial_active")),
                           "reason": "subscribed" if eligible else "try/free"}
     return resolve
 
@@ -80,8 +81,7 @@ class TestOpportunityPostAuthority(unittest.TestCase):
     def test_paid_tier_applies_and_records(self):
         calls = []
         auth = self._authority(
-            {"a1": {"tier": "starter", "effective_tier": "starter",
-                    "trial_active": False}}, calls)
+            {"a1": {"tier": "starter", "effective_tier": "starter"}}, calls)
         rec = auth.request_change("opportunity.post", "a1",
                                   _posting_payload("a1"))
         self.assertEqual(rec["status"], "applied")
@@ -91,28 +91,26 @@ class TestOpportunityPostAuthority(unittest.TestCase):
         self.assertEqual(res["artist_id"], "a1")
         self.assertEqual(res["tier"], "starter")
         self.assertEqual(res["effective_tier"], "starter")
-        self.assertEqual(res["trial_active"], False)
+        self.assertNotIn("trial_active", res)
         self.assertEqual(res["opp_id"], "opp-0001")
         self.assertEqual(res["posted_by"], "ava")
         self.assertEqual(auth.decisions()[-1]["kind"], "opportunity.post")
 
-    def test_active_trial_applies(self):
+    def test_paid_full_label_applies(self):
         calls = []
         auth = self._authority(
-            {"a2": {"tier": "try", "effective_tier": "full_label",
-                    "trial_active": True}}, calls)
+            {"a2": {"tier": "full_label", "effective_tier": "full_label"}},
+            calls)
         rec = auth.request_change("opportunity.post", "a2",
                                   _posting_payload("a2"))
         self.assertEqual(rec["status"], "applied")
-        self.assertEqual(rec["result"]["trial_active"], True)
         self.assertEqual(rec["result"]["effective_tier"], "full_label")
         self.assertEqual(len(calls), 1)
 
     def test_try_free_refused_and_applier_never_called(self):
         calls = []
         auth = self._authority(
-            {"a3": {"tier": "try", "effective_tier": "try",
-                    "trial_active": False}}, calls)
+            {"a3": {"tier": "try", "effective_tier": "try"}}, calls)
         rec = auth.request_change("opportunity.post", "a3",
                                   _posting_payload("a3"))
         self.assertEqual(rec["status"], "refused")
@@ -125,8 +123,7 @@ class TestOpportunityPostAuthority(unittest.TestCase):
     def test_non_ava_actor_refused(self):
         calls = []
         auth = self._authority(
-            {"a1": {"tier": "pro", "effective_tier": "pro",
-                    "trial_active": False}}, calls)
+            {"a1": {"tier": "pro", "effective_tier": "pro"}}, calls)
         rec = auth.request_change("opportunity.post", "a1",
                                   _posting_payload("a1"), actor="owner")
         self.assertEqual(rec["status"], "refused")
@@ -135,8 +132,7 @@ class TestOpportunityPostAuthority(unittest.TestCase):
     def test_unknown_kind_refused(self):
         calls = []
         auth = self._authority(
-            {"a1": {"tier": "pro", "effective_tier": "pro",
-                    "trial_active": False}}, calls)
+            {"a1": {"tier": "pro", "effective_tier": "pro"}}, calls)
         rec = auth.request_change("opportunity.publish", "a1",
                                   _posting_payload("a1"))
         self.assertEqual(rec["status"], "refused")
@@ -235,7 +231,7 @@ class TestOpportunityPostServer(unittest.TestCase):
         self.assertEqual(dec["status"], "applied", dec)
         self.assertEqual(dec["result"]["artist_id"], aid)
         self.assertEqual(dec["result"]["effective_tier"], "starter")
-        self.assertEqual(dec["result"]["trial_active"], False)
+        self.assertNotIn("trial_active", dec["result"])
         self.assertTrue(dec["result"]["opp_id"])
         # The lead shows up in find_opportunities ...
         s, opps = call(self.base, "/api/opportunities", token=self.owner)
@@ -253,17 +249,21 @@ class TestOpportunityPostServer(unittest.TestCase):
         kinds = [(d["kind"], d["status"]) for d in r["decisions"]]
         self.assertIn(("opportunity.post", "applied"), kinds)
 
-    def test_active_trial_artist_post_applies(self):
+    def test_signup_asking_for_a_trial_gets_no_trial(self):
+        # The free trial was removed 2026-11-16: a signup that still
+        # sends "trial": true is ignored — the artist stays on Try
+        # and AVA refuses to post for them.
         _, artist = call(self.base, "/api/public/signup",
                          {"name": "Trial Tess", "email": "trial-tess@example.com",
                           "password": "artist-pass-123", "trial": True})
         aid = artist["artist_id"]
+        self.assertEqual(artist["tier"], "try")
+        self.assertNotIn("trial", artist)
         s, r = self._post_lead(aid, title="Trial Audition Call")
         self.assertEqual(s, 200, r)
-        self.assertEqual(r["decision"]["status"], "applied", r["decision"])
-        self.assertEqual(r["decision"]["result"]["trial_active"], True)
-        self.assertEqual(r["decision"]["result"]["effective_tier"],
-                         "full_label")
+        self.assertEqual(r["decision"]["status"], "refused", r["decision"])
+        self.assertEqual(r["decision"]["result"]["effective_tier"], "try")
+        self.assertNotIn("trial_active", r["decision"]["result"])
 
     def test_try_free_artist_post_refused_and_no_lead(self):
         aid = self._signup("Free Fred", "free-fred@example.com")
