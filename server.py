@@ -68,6 +68,7 @@ Limits, stated so they cannot drift:
 """
 import json
 import os
+import re
 import hmac
 import sys
 from dataclasses import asdict, is_dataclass
@@ -85,6 +86,7 @@ import outbox as outbox_mod  # noqa: E402
 from ava_braid import AvaBraid, AVA_FINGERPRINT  # noqa: E402
 from ava_authority import (AvaAuthority, ALLOWED as AVA_ALLOWED,  # noqa: E402
                            REFUSED as AVA_REFUSED)  # noqa: E402
+from ava_sms import AvaSms, twilio_configured  # noqa: E402
 
 # Offline outbox (v1.1): replay cache keyed by (token, outbox kind, key).
 # Replaying a key returns the original result and applies nothing
@@ -124,8 +126,70 @@ STORE_MODE = "supabase" if STORE.initialize() else "in-memory"
 # these endpoints are owner-only.
 BRAID = AvaBraid.from_env()
 BRAID.initialize()
+
+
+def _ava_opportunity_eligibility(kind, target, payload):
+    """Eligibility resolver for AVA opportunity.post (John's TAP
+    flow step 3, 2026-11-16). Read-only: reads the artist's stored
+    tier and live-trial state from the core, never writes. Returns
+    (eligible, detail). Eligible = effective tier is a paid tier
+    (starter / pro / full_label); a live trial counts as Full Label
+    while it runs. Try/free with no live trial is never eligible.
+    Unknown artist -> not eligible (fail closed)."""
+    payload = payload or {}
+    artist_id = payload.get("artist_id") or target or ""
+    artist = APP.core.artists.get(artist_id)
+    if artist is None:
+        return False, {"artist_id": artist_id, "tier": None,
+                       "effective_tier": None, "trial_active": False,
+                       "reason": "unknown artist %r" % (artist_id,)}
+    tier = APP.core.effective_tier(artist_id)
+    trial = bool(artist.email and APP.core.trial_active(artist.email))
+    eligible = tier in ("starter", "pro", "full_label")
+    if eligible:
+        reason = ("artist %s is subscribed: effective tier %s%s"
+                  % (artist_id, tier,
+                     " (live trial)" if trial else ""))
+    else:
+        reason = ("artist %s is on Try/free with no live trial — AVA "
+                  "posts leads only for subscribed artists" % (artist_id,))
+    return eligible, {"artist_id": artist_id, "tier": artist.tier,
+                      "effective_tier": tier, "trial_active": trial,
+                      "reason": reason}
+
+
+def _ava_post_opportunity(token, payload):
+    """Applier for AVA opportunity.post. Uses the EXISTING
+    opportunities engine (owner-only add_opportunity) — no parallel
+    leads system. Then Discover: publish the artist's profile ONLY
+    when a bio is supplied or the artist has no profile yet, so an
+    existing bio is never clobbered with an empty one; the profile
+    step is best-effort and never fails the posted lead. Posting
+    never charges anything and never changes a tier."""
+    artist_id = payload["artist_id"]
+    opp = APP.add_opportunity(
+        token, payload["title"], payload["kind"],
+        payload.get("skills", []), payload.get("location", ""),
+        payload.get("date", ""), int(payload.get("pay_cents", 0)))
+    bio = (payload.get("bio") or "").strip()
+    if bio or artist_id not in APP.showcase.profiles:
+        try:
+            APP.publish_profile(token, artist_id, bio)
+        except Exception:
+            pass
+    return opp
+
+
+# AVA's texts to John (ava_sms.py): urgent problems text at once,
+# routine items ride one combined digest. Until John's Twilio
+# unblock (Cloudflare checkbox + paid upgrade), sends queue
+# gracefully — twilio_configured() is False and nothing crashes.
+SMS = AvaSms()
+
 AUTHORITY = AvaAuthority(
     braid=BRAID,
+    sms=SMS,
+    eligibility=_ava_opportunity_eligibility,
     appliers={
         "task.add": lambda tok, p: APP.add_task(
             tok, p["artist_id"], p.get("kind", ""), p.get("title", ""),
@@ -140,12 +204,37 @@ AUTHORITY = AvaAuthority(
             tok, p["artist_id"], p.get("title", p.get("to", "")), p["text"]),
         "production.note": lambda tok, p: APP.production_note(
             tok, p["production_id"], p["text"]),
+        "opportunity.post": _ava_post_opportunity,
     })
 
 # In-memory trial claims, used ONLY when Supabase is not live.
 # Process-local: does NOT survive a restart (the v1 limit the Supabase
 # wiring removes — tap.claim_trial() is the durable record).
 TRIAL_CLAIMS: set = set()
+
+
+def _parse_cents(value, name):
+    """Forgiving whole-cents parser for money fields: accepts an
+    int, or a string with whitespace / "$" / commas stripped
+    ("1,000", "$1,000"). A decimal is refused with a plain-words
+    error — this field is cents, $1 = 100 cents, so $50 is 5000,
+    never 50.00. Anything else is refused with what to type."""
+    if isinstance(value, bool):
+        raise AgentError("%s must be a whole number of cents "
+                         "($1 = 100 cents, so $50 is 5000)" % name)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value != int(value):
+            raise AgentError("%s must be a whole number of cents "
+                             "($1 = 100 cents, so $50 is 5000)" % name)
+        return int(value)
+    text = str(value or "").strip().replace("$", "").replace(",", "").strip()
+    if not re.fullmatch(r"-?\d+", text or ""):
+        raise AgentError("%s must be a whole number of cents "
+                         "($1 = 100 cents, so $50 is 5000) — got %r"
+                         % (name, value))
+    return int(text)
 
 
 def ser(obj):
@@ -323,12 +412,23 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     base.update({"status": "failed",
                                  "error": "sign in again to send this: " + str(e)})
+                    AUTHORITY.report_problem(
+                        "outbox", kind,
+                        "An offline %s needs a fresh sign-in before it can "
+                        "be sent — it is still waiting in the queue"
+                        % (policy["label"],),
+                        detail=str(e))
                     results.append(base)
                     continue
             try:
                 result = self._apply_sync_item(tok, kind, item.get("body") or {})
             except Exception as e:
                 base.update({"status": "failed", "error": str(e)})
+                AUTHORITY.report_problem(
+                    "outbox", kind,
+                    "An offline %s could not be sent — it is still "
+                    "waiting in the queue" % (policy["label"],),
+                    detail=str(e))
                 results.append(base)
                 continue
             self._replay_put(kind, tok, key, result)
@@ -386,7 +486,12 @@ class Handler(BaseHTTPRequestHandler):
                                         "braid": BRAID.status(),
                                         "allowed": AVA_ALLOWED,
                                         "refused": AVA_REFUSED,
-                                        "decisions_recorded": len(AUTHORITY.decisions())})
+                                        "decisions_recorded": len(AUTHORITY.decisions()),
+                                        "problems_open": len(
+                                            [p for p in AUTHORITY.problems()
+                                             if p["status"] == "open"]),
+                                        "sms_pending": len(SMS.list_pending()),
+                                        "twilio_configured": twilio_configured()})
             if path == "/api/ava/decisions":
                 # Owner-only audit ledger: every AVA change request,
                 # applied / refused / failed / pending-human.
@@ -394,6 +499,20 @@ class Handler(BaseHTTPRequestHandler):
                     raise AuthError("owner only")
                 return self._send(200, {"ok": True,
                                         "decisions": ser(AUTHORITY.decisions())})
+            if path == "/api/owner/problems":
+                # Owner-only problems list: every problem AVA
+                # detected, when it happened, and its status — plus
+                # the texts to John (held for the digest, sent, or
+                # queued because Twilio is not configured yet).
+                # A non-owner gets the same refusal as any other
+                # owner-only route: nothing about problems leaks.
+                if APP.secure._require(self._token()) != OWNER:
+                    raise AuthError("owner only")
+                return self._send(200, {"ok": True,
+                                        "problems": AUTHORITY.problems(),
+                                        "sms_pending": SMS.list_pending(),
+                                        "sms_notifications": AUTHORITY.notifications(),
+                                        "twilio_configured": twilio_configured()})
             if path == "/api/app-entry":
                 # Authenticated users only: reveals the (hidden) working-app
                 # route to someone who already holds a valid session.
@@ -503,14 +622,67 @@ class Handler(BaseHTTPRequestHandler):
                 payload = dict(body.get("payload") or {})
                 rec = AUTHORITY.request_change(
                     body.get("kind"), body.get("target"), payload, token=tok)
+                if rec.get("status") == "failed":
+                    # An AVA change that FAILED (not refused — refused
+                    # is governance working) blocks work: it is a
+                    # problem for the owner, listed + texted.
+                    AUTHORITY.report_problem(
+                        "action", body.get("kind") or "",
+                        "AVA could not carry out %r: %s"
+                        % (body.get("kind"), rec.get("reason") or ""),
+                        detail="target: %s" % (body.get("target") or "",))
+                return self._send(200, {"ok": True, "decision": ser(rec)})
+            if path == "/api/owner/digest/send":
+                # Owner-only: send the held routine texts to John as
+                # ONE combined text now. Nothing pending -> says so.
+                if APP.secure._require(tok) != OWNER:
+                    raise AuthError("owner only")
+                return self._send(200, {"ok": True, **SMS.send_digest()})
+            if path.startswith("/api/owner/problems/") and path.endswith("/resolve"):
+                # Owner-only: mark a problem fixed — ONLY on a
+                # verified check (verified=true + what was checked).
+                # Anything else is refused and the problem stays open.
+                if APP.secure._require(tok) != OWNER:
+                    raise AuthError("owner only")
+                pid = path.split("/")[4]
+                rec = AUTHORITY.resolve_problem(
+                    pid, bool(body.get("verified")),
+                    body.get("verification") or body.get("note"))
+                if rec["status"] == "refused":
+                    return self._send(400, {"error": rec["reason"],
+                                            "decision": ser(rec)})
+                if rec["status"] == "failed":
+                    return self._send(400, {"error": rec["reason"],
+                                            "decision": ser(rec)})
+                return self._send(200, {"ok": True, "decision": ser(rec)})
+            if path.startswith("/api/owner/problems/") and path.endswith("/approve-message"):
+                # Owner-only: approve a customer message AVA queued
+                # about a problem. The app never sends it — the
+                # owner sends it through their own channel.
+                if APP.secure._require(tok) != OWNER:
+                    raise AuthError("owner only")
+                pid = path.split("/")[4]
+                rec = AUTHORITY.approve_customer_message(pid)
+                if rec["status"] == "failed":
+                    return self._send(400, {"error": rec["reason"],
+                                            "decision": ser(rec)})
                 return self._send(200, {"ok": True, "decision": ser(rec)})
             if path == "/api/public/signup":
                 key = self._idem_key()
                 hit = self._replay_get("signup", tok, key)
                 if hit is not None:
                     return self._send(200, hit)
-                artist = APP.public_signup(body.get("name", ""), body.get("email", ""),
-                                           body.get("password", ""))
+                try:
+                    artist = APP.public_signup(body.get("name", ""), body.get("email", ""),
+                                               body.get("password", ""))
+                except AgentError as e:
+                    # A duplicate email is the common case: say what
+                    # to do next instead of a dead end.
+                    if "already exists" in str(e):
+                        raise AgentError(str(e) + " — sign in with your "
+                                         "artist ID and password instead of "
+                                         "creating a second account")
+                    raise
                 trial = None
                 if body.get("trial") is True:
                     trial = self._claim_trial_public(artist.email, artist.artist_id)
@@ -525,8 +697,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, result)
             if path == "/api/public/trial/claim":
                 email = (body.get("email") or "").strip().lower()
-                return self._send(200, {"ok": True,
-                                        **self._claim_trial_public(email, body.get("artist_id"))})
+                try:
+                    return self._send(200, {"ok": True,
+                                            **self._claim_trial_public(email, body.get("artist_id"))})
+                except AgentError as e:
+                    if "already claimed" in str(e):
+                        raise AgentError(str(e) + " — sign in to your "
+                                         "existing account, or pick a paid "
+                                         "plan instead")
+                    raise
             if path == "/api/public/checkout":
                 # Public sales checkout: subscription only, for an existing
                 # artist account. Booking/merch checkouts need a session
@@ -534,25 +713,50 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("kind", "subscription") != "subscription":
                     raise AgentError("public checkout is for tier subscriptions only; "
                                      "sign in for booking or merch payments")
-                return self._send(200, APP.create_public_subscription_checkout(
-                    artist_id=body["artist_id"], tier=body["tier"],
-                    yearly=bool(body.get("yearly")),
-                    success_url=body.get("success_url", ""),
-                    cancel_url=body.get("cancel_url", "")))
+                try:
+                    return self._send(200, APP.create_public_subscription_checkout(
+                        artist_id=body["artist_id"], tier=body["tier"],
+                        yearly=bool(body.get("yearly")),
+                        success_url=body.get("success_url", ""),
+                        cancel_url=body.get("cancel_url", "")))
+                except Exception as e:
+                    AUTHORITY.report_problem(
+                        "payment", body.get("artist_id") or "public-checkout",
+                        "A customer could not start a subscription "
+                        "checkout — no payment was taken",
+                        detail=str(e))
+                    raise
             if path == "/api/stripe/checkout":
-                return self._send(200, APP.create_stripe_checkout(
-                    tok, kind=body.get("kind", "subscription"),
-                    artist_id=body.get("artist_id"), tier=body.get("tier"),
-                    yearly=bool(body.get("yearly")),
-                    booking_id=body.get("booking_id"), order_id=body.get("order_id"),
-                    success_url=body.get("success_url", ""),
-                    cancel_url=body.get("cancel_url", "")))
+                try:
+                    return self._send(200, APP.create_stripe_checkout(
+                        tok, kind=body.get("kind", "subscription"),
+                        artist_id=body.get("artist_id"), tier=body.get("tier"),
+                        yearly=bool(body.get("yearly")),
+                        booking_id=body.get("booking_id"), order_id=body.get("order_id"),
+                        success_url=body.get("success_url", ""),
+                        cancel_url=body.get("cancel_url", "")))
+                except Exception as e:
+                    AUTHORITY.report_problem(
+                        "payment", body.get("artist_id") or "stripe-checkout",
+                        "A checkout could not be created — no payment "
+                        "was taken",
+                        detail=str(e))
+                    raise
             if path == "/api/stripe/confirm":
                 key = self._idem_key()
                 hit = self._replay_get("stripe.confirm", tok, key)
                 if hit is not None:
                     return self._send(200, hit)
-                out = APP.record_stripe_payment(tok, body["session_id"])
+                try:
+                    out = APP.record_stripe_payment(tok, body["session_id"])
+                except Exception as e:
+                    AUTHORITY.report_problem(
+                        "payment", body.get("session_id") or "stripe-confirm",
+                        "A Stripe payment could not be confirmed/recorded "
+                        "— the customer may have paid and the tier or "
+                        "receipt may not be set",
+                        detail=str(e))
+                    raise
                 out["supabase_record"] = self._record_cleared_supabase(out)
                 self._replay_put("stripe.confirm", tok, key, out)
                 return self._send(200, out)
@@ -568,8 +772,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/login-owner":
                 return self._send(200, {"token": APP.login_owner(body["password"]), "principal": "owner"})
             if path == "/api/login-artist":
-                return self._send(200, {"token": APP.login_artist(body["artist_id"], body["password"]),
-                                        "principal": body["artist_id"]})
+                # Artist IDs are typed by hand: trim stray spaces.
+                return self._send(200, {"token": APP.login_artist((body["artist_id"] or "").strip(), body["password"]),
+                                        "principal": (body["artist_id"] or "").strip()})
             if path == "/api/logout":
                 APP.logout(tok)
                 return self._send(200, {"ok": True})
@@ -586,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/opportunities":
                 return self._send(200, APP.add_opportunity(tok, body["title"], body["kind"],
                                                            body.get("skills", []), body.get("location", ""),
-                                                           body.get("date", ""), int(body.get("pay_cents", 0))))
+                                                           body.get("date", ""), _parse_cents(body.get("pay_cents", 0), "pay")))
             if path == "/api/bookings/offer":
                 key = self._idem_key()
                 hit = self._replay_get("booking.offer", tok, key)
@@ -606,27 +811,27 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bookings/complete":
                 return self._send(200, APP.complete_booking(tok, body["booking_id"]))
             if path == "/api/bookings/collect":
-                return self._send(200, APP.collect(tok, body["booking_id"], int(body["cleared_cents"]), body["stage"]))
+                return self._send(200, APP.collect(tok, body["booking_id"], _parse_cents(body["cleared_cents"], "cleared amount"), body["stage"]))
             if path == "/api/bookings/pay-cut":
-                return self._send(200, APP.pay_cut(tok, body["receipt"], int(body["cut_cents"]), body["payee"]))
+                return self._send(200, APP.pay_cut(tok, body["receipt"], _parse_cents(body["cut_cents"], "cut"), body["payee"]))
             if path == "/api/bookings/message":
                 return self._send(200, APP.send_message(tok, body["booking_id"], body["text"]))
             if path == "/api/calc-11vt":
-                cents = int(body["cleared_cents"])
+                cents = _parse_cents(body["cleared_cents"], "cleared amount")
                 if body.get("cleared") is False:
                     return self._send(400, {"error": "uncleared money is never split"})
                 if cents <= 0:
                     return self._send(400, {"error": "cleared gross must be positive"})
                 receipt = split_cleared(cents, "gig-pay-cleared")
                 split = dict(receipt["split"])
-                cut = int(body.get("cut_cents", 0))
+                cut = _parse_cents(body.get("cut_cents", 0), "cut")
                 if cut > split["V8"]:
                     return self._send(400, {"error": "cut exceeds V8; cuts come out of V8 only"})
                 split["V8_after_cut"] = split["V8"] - cut
                 return self._send(200, {"split": split, "total_check": sum(split[k] for k in split if k != "V8_after_cut")})
             if path == "/api/shop/products":
                 return self._send(200, APP.add_product(tok, body["artist_id"], body["name"], body["kind"],
-                                                       int(body["price_cents"]), int(body["stock"])))
+                                                       _parse_cents(body["price_cents"], "price"), int(body["stock"])))
             if path == "/api/shop/order":
                 key = self._idem_key()
                 hit = self._replay_get("merch.order", tok, key)
@@ -638,7 +843,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/shop/confirm":
                 return self._send(200, APP.confirm_merch_order(tok, body["order_id"]))
             if path == "/api/shop/clear":
-                return self._send(200, APP.clear_merch_order(tok, body["order_id"], int(body["cleared_cents"])))
+                return self._send(200, APP.clear_merch_order(tok, body["order_id"], _parse_cents(body["cleared_cents"], "cleared amount")))
             if path == "/api/shop/fulfill":
                 return self._send(200, APP.fulfill_merch_order(tok, body["order_id"], body.get("shipping_note", "")))
             if path == "/api/shop/cancel":
@@ -647,9 +852,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, APP.restock_product(tok, body["product_id"], int(body["qty"])))
             if path == "/api/campaigns":
                 return self._send(200, APP.create_campaign(tok, body["artist_id"], body["title"],
-                                                           body.get("channels", []), int(body["budget_cap_cents"])))
+                                                           body.get("channels", []), _parse_cents(body["budget_cap_cents"], "budget cap")))
             if path == "/api/campaigns/spend":
-                return self._send(200, APP.campaign_spend(tok, body["campaign_id"], int(body["amount_cents"]), body.get("note", "")))
+                return self._send(200, APP.campaign_spend(tok, body["campaign_id"], _parse_cents(body["amount_cents"], "spend"), body.get("note", "")))
             if path == "/api/campaigns/draft":
                 return self._send(200, APP.draft_post(tok, body["campaign_id"], body["text"]))
             if path == "/api/campaigns/approve":
@@ -693,7 +898,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, APP.decide_connect_request(tok, body["request_id"], bool(body["accept"])))
             if path == "/api/expenses":
                 return self._send(200, APP.add_expense(tok, body["artist_id"], body.get("category", ""),
-                                                       int(body.get("amount_cents", 0)), body.get("note", "")))
+                                                       _parse_cents(body.get("amount_cents", 0), "expense"), body.get("note", "")))
             if path == "/api/trial/claim":
                 # Owner only. Durable when Supabase is live (tap.claim_trial);
                 # process-local claim set when in-memory (does not survive
@@ -734,9 +939,22 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(n) if n else b""
         try:
             if not APP.stripe._webhook_secret:
+                AUTHORITY.report_problem(
+                    "webhook", "stripe-webhook",
+                    "Stripe webhook secret is not configured — paid "
+                    "checkouts cannot be confirmed automatically",
+                    detail="Set STRIPE_WEBHOOK_SECRET, then re-send the "
+                           "event from the Stripe Dashboard.")
                 return self._send(400, {"error": "webhook secret is not configured"})
             if not APP.stripe.verify_webhook_signature(
                     raw, self.headers.get("Stripe-Signature") or ""):
+                AUTHORITY.report_problem(
+                    "webhook", "stripe-webhook",
+                    "A Stripe webhook arrived with a signature that did "
+                    "not verify — the event was refused, nothing was "
+                    "recorded",
+                    detail="Check STRIPE_WEBHOOK_SECRET matches the "
+                           "endpoint secret in the Stripe Dashboard.")
                 return self._send(400, {"error": "invalid webhook signature"})
             event = json.loads(raw.decode())
             if event.get("type") == "checkout.session.completed":
@@ -747,8 +965,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "received": True,
                                     "ignored_type": event.get("type")})
         except (AgentError, AuthError) as e:
+            AUTHORITY.report_problem(
+                "payment", "stripe-webhook",
+                "Stripe reported a paid checkout but recording it "
+                "failed — the customer may have paid and the tier or "
+                "receipt may not be set",
+                detail=str(e))
             return self._send(400, {"error": str(e)})
         except Exception as e:
+            AUTHORITY.report_problem(
+                "webhook", "stripe-webhook",
+                "A Stripe webhook could not be processed",
+                detail=type(e).__name__ + ": " + str(e))
             return self._send(500, {"error": type(e).__name__ + ": " + str(e)})
 
     def _claim_trial_public(self, email: str, artist_id=None) -> dict:
@@ -800,6 +1028,12 @@ class Handler(BaseHTTPRequestHandler):
                 design_order_id=None)
             return {"ok": True, "store": STORE_MODE}
         except SupabaseError as e:
+            AUTHORITY.report_problem(
+                "payment", recorded.get("artist_id") or "stripe",
+                "A cleared payment was recorded in the app but saving "
+                "it to the durable store failed — the in-app receipt "
+                "stands, the durable copy does not",
+                detail=str(e))
             return {"ok": False, "store": STORE_MODE, "note": "Supabase record failed: " + str(e)}
 
 
