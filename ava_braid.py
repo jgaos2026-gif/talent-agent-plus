@@ -107,7 +107,9 @@ def _load_immune_adapter():
                                "..", "..", "bct", "integrity-fabric-v4",
                                "integration"),
                   os.path.expanduser("~/workspace/bct/integrity-fabric-v4"
-                                     "/integration")]
+                                     "/integration"),
+                  os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "immune")]
     for c in candidates:
         if c and os.path.isfile(os.path.join(c, "adapter.py")):
             if c not in sys.path:
