@@ -15,7 +15,7 @@
 <button id="nav-promo" onclick="show('promo')">Promoter</button>
 <button id="nav-prod" onclick="show('prod')">Producer</button>
 <button id="nav-sect" onclick="show('sect')">Secretary</button>
-<button id="nav-money" onclick="show('money')">11VT</button>
+<button id="nav-money" onclick="show('money')">Money split</button>
 <button id="nav-discover" onclick="show('discover')">Discover</button>
 </nav>
 <main>
@@ -28,8 +28,13 @@
 <p class="muted">Owner only. Store, Stripe, receipts, and trials at a glance.</p>
 <button class="btn" onclick="loadOwnerOverview()">Load overview</button>
 <pre id="ownerInfo"></pre></div>
-<div class="card"><h2>Proof of BCT — braid verification</h2>
-<p class="muted">Booking state transitions are chained and verified (BCT gate); the reflex probe is simulation-only and certifies nothing. The Supabase evidence chain is checked live when a durable store is configured.</p>
+<div class="card"><h2>Problems — things AVA spotted</h2>
+<p class="muted">Anything that blocks a customer or an order — a payment that did not record, a checkout that would not start, a message Stripe sent that did not check out, a queued item that would not send. Each problem is recorded as an AVA Decision Record. A problem is only marked fixed after a check confirms it is fixed — never on an attempt. Blocking problems text John at once; the rest wait in one combined text you can send below.</p>
+<button class="btn" onclick="loadProblems()">Show problems</button>
+<button class="btn2" onclick="sendDigest()">Send me the held texts now</button>
+<div id="problemsOut"></div></div>
+<div class="card"><h2>Proof of BCT — checks every booking change was recorded in order</h2>
+<p class="muted">Every booking change is chained and checked, so a tampered or out-of-order record is caught. (BCT is the name for that check.) The reflex probe is simulation-only and certifies nothing. The Supabase evidence chain is checked live when a durable store is configured.</p>
 <button class="btn" onclick="loadBctProof()">Run BCT proof panel</button>
 <pre id="bctInfo"></pre></div>
 <div class="card"><h2>Stripe checkout — confirm a paid session</h2>
@@ -42,11 +47,11 @@
 <label>Order ID (merch kind) <input id="ckOrder" placeholder="order-0001"></label>
 <button class="btn" onclick="createCheckout()">Create Checkout Session</button>
 <pre id="ckOut"></pre>
-<label>Stripe session ID to confirm <input id="ckSession" placeholder="cs_test_..."></label>
+<label>Stripe session ID to confirm <input id="ckSession" placeholder="cs_live_..."></label>
 <button class="btn2" onclick="confirmCheckout()">Confirm paid session</button>
 <pre id="ckConfirmOut"></pre></div>
 <div class="card"><h2>AVA</h2>
-<p class="muted">AVA is the assistant that runs this system. The full AVA Sovereign — her memory, her room, and the owner's side — lives in the AVA app, not on this page. Nothing about the owner's room is shown here to anyone but the owner, and this page is owner-only.</p></div>
+<p class="muted">AVA is the assistant that runs this system. Her full version lives in the AVA app, not on this page.</p></div>
 </section>
 
 <section id="view-home" class="view">
@@ -65,7 +70,7 @@
 <div class="card"><h2>Limits — read first</h2>
 <ul>
 <li>Single-process, in-memory v1. Restart clears all data and sessions.</li>
-<li>Payments: Stripe Checkout when a key is configured (live or test by key); otherwise recorded only, Stripe NOT_CONNECTED. A payment is recorded only after Stripe reports it paid.</li>
+<li>Payments: Stripe Checkout when a live key is configured; otherwise recorded only, Stripe NOT_CONNECTED. A payment is recorded only after Stripe reports it paid.</li>
 <li>Social posts are drafts, never posted live. Releases export locally, never to a distributor.</li>
 <li>Cleared money is never toggled by a click. Clearing requires the cleared amount, checked by the engine.</li>
 <li>This is not a licensed talent agency. Union and CA/NY bookings go through a licensed franchised agent or attorney.</li>
@@ -91,7 +96,7 @@
 <label>Skills <input id="oSkills" placeholder="music"></label>
 <label>Location <input id="oLoc"></label>
 <label>Date <input type="date" id="oDate"></label>
-<label>Pay, cents <input type="number" id="oPay" value="100000"></label>
+<label>Pay, in cents — $1 = 100 cents, so $1,000 is 100000 <input type="text" inputmode="numeric" id="oPay" value="100000"></label>
 <button class="btn" onclick="addOpp()">Add opportunity (owner only)</button>
 <button class="btn2" onclick="listOpps()">List opportunities</button>
 <pre id="oppList"></pre>
@@ -113,7 +118,7 @@
 <label>Artist ID <input id="sArtist"></label>
 <label>Product name <input id="sName"></label>
 <label>Kind <input id="sKind" placeholder="shirt"></label>
-<label>Price, cents <input type="number" id="sPrice" value="2500"></label>
+<label>Price, in cents — $1 = 100 cents, so $25 is 2500 <input type="text" inputmode="numeric" id="sPrice" value="2500"></label>
 <label>Stock <input type="number" id="sStock" value="10"></label>
 <button class="btn" onclick="addProduct()">Add product</button>
 <button class="btn2" onclick="loadShop()">Show shop</button>
@@ -123,7 +128,7 @@
 <button class="btn" onclick="orderMerch()">Order</button>
 <label>Order ID <input id="sOrder"></label>
 <button class="btn2" onclick="shopAction('confirm')">Confirm order</button>
-<label>Cleared amount, cents (must equal order total) <input type="number" id="sCleared"></label>
+<label>Cleared amount, in cents — must equal the order total ($1 = 100 cents) <input type="text" inputmode="numeric" id="sCleared"></label>
 <button class="btn2" onclick="shopAction('clear')">Clear order</button>
 <button class="btn2" onclick="shopAction('fulfill')">Fulfill order</button>
 <button class="btn2" onclick="shopAction('cancel')">Cancel order</button>
@@ -136,10 +141,10 @@
 <label>Artist ID <input id="cArtist"></label>
 <label>Campaign title <input id="cTitle"></label>
 <label>Channels, comma separated <input id="cChan" placeholder="social"></label>
-<label>Budget cap, cents <input type="number" id="cCap" value="10000"></label>
+<label>Budget cap, in cents — $1 = 100 cents, so $100 is 10000 <input type="text" inputmode="numeric" id="cCap" value="10000"></label>
 <button class="btn" onclick="addCampaign()">Create campaign</button>
 <label>Campaign ID <input id="cId"></label>
-<label>Spend, cents <input type="number" id="cSpend" value="1000"></label>
+<label>Spend, in cents — $1 = 100 cents <input type="text" inputmode="numeric" id="cSpend" value="1000"></label>
 <label>Note <input id="cNote"></label>
 <button class="btn2" onclick="campaignSpend()">Spend (capped)</button>
 <label>Draft post text <textarea id="cPost"></textarea></label>
@@ -189,24 +194,24 @@
 <button class="btn2" onclick="logCall()">Log call outcome</button>
 <button class="btn2" onclick="listCalls()">List calls</button>
 <label>Expense category <input id="expCat"></label>
-<label>Expense, cents <input type="number" id="expAmt"></label>
+<label>Expense, in cents — $1 = 100 cents <input type="text" inputmode="numeric" id="expAmt"></label>
 <label>Expense note <input id="expNote"></label>
 <button class="btn2" onclick="addExpense()">Add expense</button></div>
 </section>
 
 <section id="view-money" class="view" style="display:none">
-<div class="card"><h2>Collect, cleared only — and the 11VT calculator</h2>
+<div class="card"><h2>Collect cleared money — and the money-split calculator (11VT)</h2>
 <label>Booking ID <input id="colBid"></label>
-<label>Cleared amount, cents <input type="number" id="colAmt"></label>
+<label>Cleared amount, in cents — $1 = 100 cents <input type="text" inputmode="numeric" id="colAmt"></label>
 <label>Stage <select id="colStage"><option value="gig-pay-cleared">gig-pay-cleared</option><option value="merch-cleared">merch-cleared</option><option value="payout-cleared">payout-cleared</option></select></label>
 <button class="btn" onclick="collect()">Collect (cleared only)</button>
 <pre id="receiptOut"></pre>
-<label>Collaborator cut, cents (from V8 only) <input type="number" id="cutAmt" value="0"></label>
+<label>Collaborator cut, in cents — from the V8 share only ($1 = 100 cents) <input type="text" inputmode="numeric" id="cutAmt" value="0"></label>
 <label>Payee (required) <input id="cutPayee"></label>
 <button class="btn2" onclick="payCut()">Pay cut from V8</button>
 <hr>
-<label>Calculator: cleared gross, cents <input type="number" id="calcGross" value="500000"></label>
-<label>Calculator: cut, cents <input type="number" id="calcCut" value="0"></label>
+<label>Calculator: cleared gross, in cents — $1 = 100 cents <input type="text" inputmode="numeric" id="calcGross" value="500000"></label>
+<label>Calculator: cut, in cents — $1 = 100 cents <input type="text" inputmode="numeric" id="calcCut" value="0"></label>
 <label>Calculator: cleared? <select id="calcCleared"><option value="true">Cleared and verified</option><option value="false">Uncleared</option></select></label>
 <button class="btn" onclick="calc11vt()">Run 11VT calculation</button>
 <pre id="calcOut"></pre></div>

@@ -87,6 +87,7 @@ from ava_braid import AvaBraid, AVA_FINGERPRINT  # noqa: E402
 from ava_authority import (AvaAuthority, ALLOWED as AVA_ALLOWED,  # noqa: E402
                            REFUSED as AVA_REFUSED)  # noqa: E402
 from ava_sms import AvaSms, twilio_configured  # noqa: E402
+from ava_chat import AvaChat  # noqa: E402
 
 # Offline outbox (v1.1): replay cache keyed by (token, outbox kind, key).
 # Replaying a key returns the original result and applies nothing
@@ -206,6 +207,84 @@ AUTHORITY = AvaAuthority(
             tok, p["production_id"], p["text"]),
         "opportunity.post": _ava_post_opportunity,
     })
+
+
+def _ava_chat_facts():
+    """Public facts for AVA chat — built from the app's own tiers at
+    call time, never hardcoded prices, so the answers can never drift
+    from what the sales page shows."""
+    from tiers import all_tiers as _all_tiers
+    offerings = []
+    for t in _all_tiers():
+        price = t["monthly"]
+        if t["yearly"] != "FREE":
+            price += " / " + t["yearly"] + " yearly"
+        feats = "; ".join((t["features"] or [])[:3])
+        offerings.append("%s — %s. %s" % (t["name"], price, feats))
+    mode = APP.stripe.mode
+    if mode == "live":
+        stripe_note = "Stripe is live — real payments."
+    elif mode == "test":
+        stripe_note = "Stripe is in test mode — no real money moves."
+    else:
+        stripe_note = ("Stripe is not set up yet — create your free "
+                       "account now and pay for a plan once the owner "
+                       "finishes payment setup.")
+    return {
+        "app": "Talent Agent Plus",
+        "contact": ("Email jgaos2026@gmail.com or call (779) 381-3167 "
+                    "(Peoria, Illinois)."),
+        "owner": ("Talent Agent Plus is built and run by JGA Enterprise "
+                  "(Jay's Graphic Arts LLC) — John Arenz, Peoria, "
+                  "Illinois."),
+        "offerings_title": "plans",
+        "offerings": offerings,
+        "flow": ("Create a free account, pick a plan — your tier is set "
+                 "only once Stripe confirms payment. Find gigs, get "
+                 "offers — nothing is booked without your approval. "
+                 "When gig money clears it splits openly across 11 "
+                 "shares (11VT), and you can check every receipt."),
+        "own_order": ("To check your own bookings, sign in as an artist "
+                      "to open your dashboard — bookings are private to "
+                      "your account. If something looks wrong, email "
+                      "jgaos2026@gmail.com or call (779) 381-3167."),
+        "proof": ("Bookings and receipts are sealed into a hash-chained "
+                  "evidence ledger — the owner can replay it to prove "
+                  "nothing was changed. The braid idea behind it "
+                  "(braided computational topology) is not proven yet — "
+                  "that is stated plainly. What you can check today is "
+                  "the ledger, the test suite, and the live Stripe "
+                  "checkout."),
+        "trial": ("The trial is 7 days of Full Label, one time per "
+                  "email, ever. No card up front; after the week you "
+                  "drop back to your plan. Claim it from the trial box "
+                  "on this page."),
+        "discounts": ("Artists on a paid plan get JGA design work "
+                      "cheaper: Starter 30% off (code ARTIST30), Pro "
+                      "40% off (code ARTIST40), Full Label 50% off "
+                      "(code ARTIST50). Order at the Jay's Graphic "
+                      "Arts store."),
+        "pay": ("Pay for a plan with Stripe Checkout from the checkout "
+                "box on this page — your tier is set the moment payment "
+                "is confirmed. %s" % stripe_note),
+        "extra": ("When gig money clears it splits across 11 vaults "
+                  "(11VT): V1 15%, V2 7.5%, V3 3.5%, V4 5%, V5 2%, V6 "
+                  "15%, V7 residual, V8 20%, V9 10%, V10 8%, V11 2% — "
+                  "always sums exactly to the cleared gross. "
+                  "Collaborator cuts come out of V8 only. Discover "
+                  "shows published artists only — opt-in, removable at "
+                  "once."),
+        "extra_keywords": ("split", "11vt", "vault", "discover", "gig",
+                           "booking", "merch", "shop"),
+    }
+
+
+def _ava_chat_answer(message):
+    """POST /api/ava/chat — public, no sign-in. AVA answers from the
+    public facts; action demands are refused + recorded as Decision
+    Records by the authority. Raises ValueError for an empty or
+    overlong message (the handler turns it into a 400)."""
+    return AvaChat(AUTHORITY, BRAID, _ava_chat_facts()).answer(message)
 
 # In-memory trial claims, used ONLY when Supabase is not live.
 # Process-local: does NOT survive a restart (the v1 limit the Supabase
@@ -632,6 +711,15 @@ class Handler(BaseHTTPRequestHandler):
                         % (body.get("kind"), rec.get("reason") or ""),
                         detail="target: %s" % (body.get("target") or "",))
                 return self._send(200, {"ok": True, "decision": ser(rec)})
+            if path == "/api/ava/chat":
+                # Public: no sign-in. AVA answers questions from the
+                # public facts; action demands are refused + recorded
+                # as Decision Records. Never leaks owner-only data.
+                try:
+                    return self._send(200, _ava_chat_answer(
+                        body.get("message")))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
             if path == "/api/owner/digest/send":
                 # Owner-only: send the held routine texts to John as
                 # ONE combined text now. Nothing pending -> says so.

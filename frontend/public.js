@@ -19,6 +19,19 @@ function netbar(show, text){
   if(show) b.textContent = text;
 }
 function offlineNote(){ return "You are offline — showing the last saved copy. Prices and listings may be out of date; nothing here can take a payment while offline."; }
+/* Every failure says what happened AND what to do next — no dead
+   ends. Server messages stay as-is; this adds the next step. */
+function hintFor(msg){
+  var m = String(msg || "");
+  if(m.indexOf("already exists") !== -1) return m + " Sign in with your artist ID and password below instead of creating a second account.";
+  if(m.indexOf("already claimed") !== -1) return m + " Sign in to your existing account, or pick a paid plan below.";
+  if(m.indexOf("wrong password") !== -1) return m + " Check the password and try again — or ask the owner to set a new one for you.";
+  if(m.indexOf("no credential") !== -1) return m + " That artist ID has no password yet — the owner sets it, or create an account above.";
+  if(m.indexOf("real email") !== -1) return m + " Type your full email address, like you@example.com.";
+  if(m.indexOf("8 characters") !== -1) return m + " Pick a password of 8 or more characters.";
+  if(m.indexOf("Stripe") !== -1 && m.indexOf("not") !== -1) return m + " Payments could not be started — try again, or write to JGA Enterprise — jgaos2026@gmail.com.";
+  return m;
+}
 async function api(path, body, method){
   var opts={method: method||(body?"POST":"GET"), headers:{"Content-Type":"application/json"}};
   if(token) opts.headers["Authorization"]="Bearer "+token;
@@ -59,29 +72,29 @@ function renderTiers(tiers, stale, at){
 }
 async function signup(){
   try{
-    var j=await TapOutbox.sendOrQueue("signup", "/api/public/signup", {name: v("suName"), email: v("suEmail"),
+    var j=await TapOutbox.sendOrQueue("signup", "/api/public/signup", {name: v("suName").trim(), email: v("suEmail").trim(),
       password: v("suPw"), trial: document.getElementById("suTrial").checked}, token);
     token=j.token; principal=j.principal;
     localStorage.setItem("tap_token", token); localStorage.setItem("tap_principal", principal);
     document.getElementById("suOut").textContent="Account created: "+j.artist_id+" ("+j.email+"). Your artist ID is "+j.artist_id+" — keep it; you sign in with it. Trial: "+JSON.stringify(j.trial);
     setOut("Welcome, "+j.artist_id+". Your account is on Try (free).");
     var w=document.getElementById("who"); if(w) w.textContent="Signed in as "+principal;
-  }catch(e){ document.getElementById("suOut").textContent=(e.queued ? "Saved offline — PENDING. " : "Error: ")+e.message; }
+  }catch(e){ document.getElementById("suOut").textContent=(e.queued ? "Saved offline — PENDING. " : "Error: ")+hintFor(e.message); }
 }
 async function claimTrial(){
   try{
-    var j=await TapOutbox.sendOrQueue("trial.claim", "/api/public/trial/claim", {email: v("trialEmail")}, token);
+    var j=await TapOutbox.sendOrQueue("trial.claim", "/api/public/trial/claim", {email: v("trialEmail").trim()}, token);
     document.getElementById("trialOut").textContent="Trial claimed for "+j.email+" — 7 days of Full Label, one time per email, ever.";
-  }catch(e){ document.getElementById("trialOut").textContent=(e.queued ? "Saved offline — PENDING. " : "Error: ")+e.message; }
+  }catch(e){ document.getElementById("trialOut").textContent=(e.queued ? "Saved offline — PENDING. " : "Error: ")+hintFor(e.message); }
 }
 async function startCheckout(){
   try{
-    var j=await TapOutbox.sendOrQueue("stripe.checkout", "/api/public/checkout", {kind: "subscription", artist_id: v("payArtist"),
+    var j=await TapOutbox.sendOrQueue("stripe.checkout", "/api/public/checkout", {kind: "subscription", artist_id: v("payArtist").trim(),
       tier: v("payTier"), yearly: v("payYearly")==="true", "public": true}, token);
     document.getElementById("payOut").textContent="Checkout ready ("+j.mode+", $"+(j.amount_cents/100).toFixed(2)+"). Opening secure checkout…";
     if(j.checkout_url) window.location.href=j.checkout_url;
     else document.getElementById("payOut").textContent="Checkout created but Stripe returned no URL. Session: "+j.session_id;
-  }catch(e){ document.getElementById("payOut").textContent=(e.queued ? "Saved offline — PENDING, not paid. " : "Error: ")+e.message; }
+  }catch(e){ document.getElementById("payOut").textContent=(e.queued ? "Saved offline — PENDING, not paid. " : "Error: ")+hintFor(e.message); }
 }
 async function loadDiscover(){
   try{
@@ -103,13 +116,13 @@ async function requestConnection(){
 }
 async function loginArtist(){
   try{
-    var j=await api("/api/login-artist", {artist_id: v("artistId"), password: v("artistPw")});
+    var j=await api("/api/login-artist", {artist_id: v("artistId").trim(), password: v("artistPw")});
     token=j.token; principal=j.principal;
     localStorage.setItem("tap_token", token); localStorage.setItem("tap_principal", principal);
     setOut("Signed in as artist "+j.principal+". Opening your dashboard…");
     var entry=await api("/api/app-entry");
     if(entry.entry) window.location.href=entry.entry;
-  }catch(e){ setOut("Error: "+e.message); }
+  }catch(e){ setOut("Error: "+hintFor(e.message)); }
 }
 async function logout(){
   try{ await api("/api/logout", {}); }catch(e){}
@@ -140,5 +153,33 @@ function syncOutbox(){
   if(!navigator.onLine) return;
   TapOutbox.sync(token).then(function(){ adoptSyncedSignup(); }).catch(function(){});
 }
+/* Ask AVA — public chat, no sign-in. AVA answers from the public
+   app (local brain); action demands are refused by the server and
+   recorded as Decision Records. Replies are added with textContent,
+   never innerHTML, so a visitor's words can never run as markup. */
+async function askAva(){
+  var input=document.getElementById("avaInput");
+  var log=document.getElementById("avaLog");
+  var brain=document.getElementById("avaBrain");
+  if(!input||!log) return;
+  var q=(input.value||"").trim();
+  if(!q){ if(brain) brain.textContent="Type a question first."; return; }
+  var qEl=document.createElement("p"); qEl.textContent="You: "+q; log.appendChild(qEl);
+  input.value="";
+  if(brain) brain.textContent="AVA is thinking…";
+  try{
+    var r=await api("/api/ava/chat", {message: q});
+    var aEl=document.createElement("p"); aEl.textContent="AVA: "+r.reply; log.appendChild(aEl);
+    if(brain) brain.textContent="Answered by "+r.brain+" · Shared memory: "+r.shared_memory;
+  }catch(e){
+    var aEl2=document.createElement("p"); aEl2.textContent="AVA: "+hintFor(e.message); log.appendChild(aEl2);
+    if(brain) brain.textContent="";
+  }
+}
+(function(){
+  var input=document.getElementById("avaInput");
+  if(input) input.addEventListener("keydown", function(e){ if(e.key==="Enter") askAva(); });
+})();
+
 TapOutbox.render();
 syncOutbox();

@@ -11,8 +11,8 @@ COLORS = {"background": "#0a0a0a", "panel": "#111111", "gold": "#d4af37",
 FONTS = "Georgia, 'Times New Roman', serif"
 STYLE = "classical serif, luxury weight"
 TAGLINE = "Agent · Merchant Store · Promoter · Producer · Secretary"
-CONTACT = {"city": "Peoria, Illinois", "phone": "(779) 396-6934",
-           "email": "johnarenz@jaysgraphicarts.com"}
+CONTACT = {"city": "Peoria, Illinois", "phone": "(779) 381-3167",
+           "email": "jgaos2026@gmail.com"}
 
 
 def header_text() -> str:
