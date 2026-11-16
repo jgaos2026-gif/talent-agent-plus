@@ -45,6 +45,10 @@ import urllib.request
 from talent_agent_plus import AgentError, TIERS, normalize_tier
 
 API_BASE = "https://api.stripe.com/v1"
+# First-month half-off coupon (2026-11-16, John's rule): 50% off,
+# once — the first month of a monthly subscription costs half the
+# monthly price and the subscription still recurs at full price.
+FIRST_MONTH_COUPON_ID = "first_month_half_off"
 # Stripe issues restricted keys (rk_live_/rk_test_) by default in the
 # Dashboard, and standard keys (sk_live_/sk_test_). Both are real API
 # keys for the same account and mode; accept both.
@@ -174,15 +178,38 @@ class StripeAdapter:
             raise StripeError("Stripe request failed (network): %s" % e.reason)
 
     # -- Checkout Sessions / PaymentIntents ------------------------------
+    def create_coupon(self, coupon_id: str = FIRST_MONTH_COUPON_ID,
+                      percent_off: int = 50) -> dict:
+        """Create (or reuse, if it already exists) the first-month
+        half-off coupon: 50% off, once, applied to the first invoice
+        of a monthly subscription. Idempotent — if Stripe reports
+        the coupon id already exists, that coupon is reused and no
+        second coupon is created. Returns the coupon dict."""
+        try:
+            return self._post("/coupons", {
+                "id": coupon_id,
+                "percent_off": str(percent_off),
+                "duration": "once",
+            })
+        except StripeError as e:
+            if "already exists" in str(e).lower() or "resource_already_exists" in str(e).lower():
+                return self._get("/coupons/" + urllib.parse.quote(coupon_id))
+            raise
+
     def create_checkout_session(self, *, amount_cents: int, currency: str = "usd",
                                 description: str = "", success_url: str = "",
                                 cancel_url: str = "",
                                 metadata: dict | None = None,
                                 subscription: bool = False,
-                                interval: str = "month") -> dict:
+                                interval: str = "month",
+                                coupon_id: str | None = None) -> dict:
         """Create a Stripe Checkout Session. subscription=True makes a
         recurring session (interval 'month' or 'year'); otherwise a
-        one-off payment session. Returns Stripe's session dict (id, url,
+        one-off payment session. coupon_id (optional) applies a Stripe
+        coupon as a one-time discount on the session — the customer
+        pays the discounted amount and the subscription still recurs
+        at full price. Omitting it leaves the default behaviour
+        unchanged. Returns Stripe's session dict (id, url,
         payment_status, ...). Raises AgentError when unconfigured."""
         if not isinstance(amount_cents, int) or amount_cents <= 0:
             raise AgentError("checkout amount must be a positive integer number of cents")
@@ -199,6 +226,8 @@ class StripeAdapter:
         }
         if subscription:
             fields["line_items[0][price_data][recurring][interval]"] = interval
+        if coupon_id:
+            fields["discounts[0][coupon]"] = coupon_id
         for k, v in (metadata or {}).items():
             fields["metadata[%s]" % k] = str(v)
         return self._post("/checkout/sessions", fields)

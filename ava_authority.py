@@ -2,9 +2,10 @@
 
 v1.2 adds opportunity.post (2026-11-16, John's TAP flow step 3):
 AVA posts leads/opportunities for subscribed artists only — paid
-tier or active trial, never Try/free — via the existing
-opportunities engine, with the eligibility check in this module
-before the applier is called, and every post a Decision Record.
+tier only, never Try/free — via the existing opportunities engine,
+with the eligibility check in this module before the applier is
+called, and every post a Decision Record. (The free trial was
+removed 2026-11-16, so there is no trial eligibility any more.)
 
 "When you can't" means AVA is the fallback operator when Rumi is
 unavailable or lacks the access — NOT a bypass around John's
@@ -24,13 +25,13 @@ GOVERNANCE entry when the chain is reachable):
   * message.draft — draft a message.
   * production.note — add a production note.
   * opportunity.post — post a lead/opportunity for a SUBSCRIBED
-    artist (paid tier or active trial only — NEVER for a Try/free
-    artist who has not subscribed). The eligibility check runs in
-    this module BEFORE the applier is called, from the resolver
-    wired in by the server; the Decision Record carries the artist,
-    the tier/trial state at post time, the opportunity, and the AVA
-    actor. Posting a lead never charges anything and never changes
-    a tier — anything money-adjacent stays refused (see below).
+    artist (paid tier only — NEVER for a Try/free artist who has
+    not subscribed). The eligibility check runs in this module
+    BEFORE the applier is called, from the resolver wired in by
+    the server; the Decision Record carries the artist, the tier
+    at post time, the opportunity, and the AVA actor. Posting a
+    lead never charges anything and never changes a tier —
+    anything money-adjacent stays refused (see below).
   * content.fix — propose a fix to public sales-page copy. The apps
     serve copy from files, so this cannot be applied at runtime: it
     is recorded as pending-human for John/Rumi to apply. That is a
@@ -47,8 +48,6 @@ recorded as a Decision Record, the action never runs):
   * deliver — release clean files / deliverables. Clean files
     release only after final payment + proof approval, by a human.
   * cancel — cancel an order. Destructive; human only.
-  * trial — claim a trial. Trial policy is one time per email ever,
-    owner-gated.
   * code — edit code, files, or service config at runtime. Recorded
     and routed to John/Rumi.
   * room — anything touching the owner's room. Refused, always.
@@ -101,7 +100,7 @@ ALLOWED = {
     "message.draft": "Draft a message.",
     "production.note": "Add a production note.",
     "opportunity.post": "Post a lead/opportunity for a subscribed artist "
-                         "(paid tier or active trial only).",
+                         "(paid tier only).",
     "content.fix": "Propose a fix to public sales-page copy (queued for a human to apply).",
     "problem.report": "Report a problem AVA detected — recorded as a Decision "
                       "Record and listed for the owner (never a customer message).",
@@ -115,10 +114,9 @@ PROBLEM_CATEGORIES = ("payment", "webhook", "outbox", "input",
                       "immune", "action", "other")
 PROBLEM_URGENT_CATEGORIES = ("payment", "webhook", "immune")
 
-# Paid tiers, for opportunity.post eligibility. A live trial makes
-# the artist's EFFECTIVE tier Full Label (core.effective_tier), so
-# a trial artist is eligible while the trial runs and drops back to
-# Try when it ends. "try" is never eligible.
+# Paid tiers, for opportunity.post eligibility. Eligibility is the
+# artist's stored tier only (the free trial was removed 2026-11-16,
+# so there is no trial override). "try" is never eligible.
 OPPORTUNITY_POST_PAID_TIERS = ("starter", "pro", "full_label")
 
 # kind -> refusal reason. Checked before the allow-list.
@@ -137,7 +135,6 @@ REFUSED = {
     "deliver": "Releasing clean files / deliverables stays at the human approval gate.",
     "order.deliver": "Clean files release only after final payment + proof approval, by a human.",
     "order.cancel": "Cancelling an order is destructive — human only.",
-    "trial.claim": "Trial claims are owner-gated, one time per email ever.",
     "code.change": "AVA does not edit code, files, or service config at runtime — routed to John/Rumi.",
     "file.change": "AVA does not edit code, files, or service config at runtime — routed to John/Rumi.",
     "config.change": "AVA does not edit code, files, or service config at runtime — routed to John/Rumi.",
@@ -160,7 +157,7 @@ class AvaAuthority:
     module ALLOWED map. eligibility: optional callable
     (kind, target, payload) -> (eligible: bool, detail: dict), used
     ONLY for "opportunity.post" — the server wires a resolver that
-    reads the artist's paid-tier / trial state from the core. When
+    reads the artist's paid-tier state from the core. When
     no resolver is wired, opportunity.post FAILS CLOSED (never
     posts blind for an artist whose subscription cannot be
     verified). A kind is applied only if it is in this
@@ -489,11 +486,11 @@ class AvaAuthority:
            (cannot verify a subscription for an unknown artist).
         2. an eligibility resolver is wired — else "failed", fail
            closed: never post blind.
-        3. resolver says eligible (paid tier or active trial) — else
-           "refused", recorded with the artist + tier/trial state.
+        3. resolver says eligible (paid tier only) — else "refused",
+           recorded with the artist + tier state.
         4. an applier is wired — else "failed".
         The applied Decision Record carries artist_id, tier,
-        effective_tier, trial_active, opp_id, and posted_by "ava".
+        effective_tier, opp_id, and posted_by "ava".
         Posting never charges and never changes a tier.
         """
         payload = payload or {}
@@ -522,7 +519,7 @@ class AvaAuthority:
             return self._record(
                 "opportunity.post", target, "refused",
                 detail.get("reason") or
-                "artist %s is not subscribed (paid tier or active trial "
+                "artist %s is not subscribed (paid tier "
                 "required) — AVA never posts leads for a Try/free artist"
                 % (artist_id,),
                 result=detail)

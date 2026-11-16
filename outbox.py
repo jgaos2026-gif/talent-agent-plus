@@ -27,9 +27,8 @@ How it works
   ``merch.clear``, ``booking.pay-cut``) is NEVER auto-retried: those
   kinds always go to ``needs-review`` so the owner checks the ledger
   first, because cleared money can never be un-split (11VT) and a
-  double collect is refused by the engine. The 7-day trial stays one
-  time per email ever — a queued trial claim replays to the same
-  claim, never a second trial.
+  double collect is refused by the engine. There is no free trial
+  any more (removed 2026-11-16), so there is no trial kind to queue.
 
 Honest boundary — what genuinely cannot work offline
 -----------------------------------------------------
@@ -49,8 +48,9 @@ Honest boundary — what genuinely cannot work offline
 
 Standing rules preserved: 11VT rates (V1 15, V2 7.5, V3 3.5, V4 5,
 V5 2, V6 15, V7 residual, V8 20, V9 10, V10 8, V11 2), cuts out of
-V8 only, cleared money only, 7-day trial one time per email ever,
-JGA discounts (Starter 30% / Pro 40% / Full Label 50%), hidden owner
+V8 only, cleared money only, no free trial any more (first month
+half off on monthly tiers instead), JGA discounts (Starter 30% /
+Pro 40% / Full Label 50%), hidden owner
 route unchanged, owner's-room secrecy (no owner data on the public
 side — the outbox list never shows another artist's actions).
 """
@@ -79,10 +79,6 @@ KINDS = {
         "auto_retry": True, "is_payment": False,
         "label": "Create artist account",
         "note": "Replay-protected by idempotency key. The queued item holds the chosen password until it syncs, then it is dropped from the queue."},
-    "trial.claim": {
-        "auto_retry": True, "is_payment": False,
-        "label": "Claim 7-day free trial",
-        "note": "One time per email, ever — a replay returns the original claim, never a second trial."},
     "booking.offer": {
         "auto_retry": True, "is_payment": False,
         "label": "Offer booking",

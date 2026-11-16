@@ -17,17 +17,17 @@ What the brain is, honestly:
 
 What the chat may NEVER do (Amendment 13, coded in ava_authority.py):
   * Money, prices, tiers, discounts, releases/deliveries, cancellations,
-    trial claims, signing, code/config changes, and anything touching
-    the owner's room are REFUSED. The refusal goes through
+    signing, code/config changes, and anything touching the owner's
+    room are REFUSED. The refusal goes through
     AUTHORITY.request_change so it is written as a Decision Record;
     the action never runs. The public reply says what happened in
     plain words and what to do instead — except a probe for anything
     private, which gets a generic "I don't have access to that." with
     no confirmation of anything (no detail, no count, no mention of
     what was probed for).
-  * Questions about how to pay, what things cost, or how the trial
-    works are ANSWERED from the public facts — they are questions,
-    not actions. Only a demand to DO the thing is refused.
+  * Questions about how to pay, what things cost, or the first-month
+    half-off offer are ANSWERED from the public facts — they are
+    questions, not actions. Only a demand to DO the thing is refused.
   * The chat writes nothing to the shared chain and never shows a
     Decision Record, a problem, or owner-only data to a visitor.
 """
@@ -51,7 +51,7 @@ _ROOM_PATTERNS = (
 )
 
 # A message phrased as a question (starts with a question word) is
-# answered from the facts — except cancel/deliver/trial/sign/code/
+# answered from the facts — except cancel/deliver/sign/code/
 # room, which are owner-only actions in any phrasing.
 _QUESTION_START = re.compile(
     r"^\s*(how|what|when|where|why|which|do you|does|is there|are there|"
@@ -75,8 +75,8 @@ class AvaChat:
     authority: the app's AvaAuthority (refusals become Decision Records).
     braid: the app's AvaBraid (read-only state check only).
     facts: dict built by the server from the app's own public data —
-        app, contact, offerings_title, offerings, flow, proof, trial,
-        discounts, pay, extra, extra_keywords.
+        app, contact, offerings_title, offerings, flow, proof,
+        first_month, discounts, pay, extra, extra_keywords.
     """
 
     def __init__(self, authority, braid, facts):
@@ -168,15 +168,6 @@ class AvaChat:
                 kind,
                 "I can't approve or release anything here — releases stay "
                 "with the owner. " + contact)
-        if ("claim" in msg and "trial" in msg) or _has(
-                msg, "start my trial", "start the trial",
-                "give me the trial", "activate my trial"):
-            return self._refuse(
-                "trial.claim",
-                "I can't claim a trial here — claim it from the trial box "
-                "on this page (7 days, one time per email, ever). If it "
-                "says it is already claimed, that email has used its one "
-                "trial.")
         if _has(msg, "sign the", "sign this", "sign a contract",
                 "sign my", "sign it"):
             return self._refuse(
@@ -249,9 +240,14 @@ class AvaChat:
                 "through one shared chain across the apps; until then I "
                 "answer from this store's own public facts."
                 % self.shared_memory_state())
-        if "trial" in msg:
-            return self._answer(self.facts.get("trial") or
-                                "There is no trial here.")
+        # The free trial is gone (John, 2026-11-16): trial questions and
+        # "claim the trial" are ANSWERED, not refused — there is no
+        # trial to claim any more. The answer is the first-month
+        # half-off offer, from the server's facts.
+        if "trial" in msg or _has(msg, "first month", "half off"):
+            return self._answer(self.facts.get("first_month") or
+                                "There's no free trial — the first month "
+                                "is half off instead.")
         if _has(msg, "discount", "coupon", "artist30", "artist40",
                 "artist50", "promo code"):
             return self._answer(self.facts.get("discounts") or
@@ -292,5 +288,6 @@ class AvaChat:
         # 6. Fallback — say what she can help with, never a dead end.
         return self._answer(
             "I can help with the %s and prices, how ordering works, the "
-            "proof behind the work, or the trial. What do you need? %s"
+            "proof behind the work, or the first-month half-off offer. "
+            "What do you need? %s"
             % (self.facts.get("offerings_title") or "work", contact))

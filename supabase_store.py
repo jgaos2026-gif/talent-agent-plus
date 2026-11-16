@@ -14,16 +14,17 @@ How it is used:
     — it never crashes, never retries in a loop, never logs a key.
   * Money and state changes go through the security-definer functions
     in the migrations, reached here as public RPC wrappers
-    (tap_claim_trial, tap_record_cleared_payment, tap_transition_booking,
+    (tap_record_cleared_payment, tap_transition_booking,
     tap_append_evidence, tap_verify_evidence_chain). The server holds
     the service-role key and is the only database client; per-person
     isolation stays enforced in the app layer (an actor may act only
     for their own artist id; the owner may act for any artist), exactly
     as the engine does today.
-  * Trial claims go through tap.claim_trial() so one-time-ever holds
-    across restarts. In-memory mode keeps a process-local claim set
-    instead — that set does NOT survive a restart (the v1 limit this
-    wiring removes once Supabase is live).
+  * The free trial was removed 2026-11-16 (John's rule) — there is
+    no trial claim path any more, in the app or in Supabase
+    (migration 003_remove_trial.sql drops tap.trials,
+    tap.claim_trial and public.tap_claim_trial once applied in the
+    Supabase dashboard; this adapter never calls them).
 
 What this is NOT (stated so it cannot drift):
   * This adapter is the durable-store CLIENT. The runtime engine
@@ -61,10 +62,6 @@ _UUID_RE = re.compile(
 
 class SupabaseError(Exception):
     """A Supabase call failed. The message never contains a key."""
-
-
-class TrialAlreadyClaimed(SupabaseError):
-    """tap.claim_trial() refused: this email already claimed a trial."""
 
 
 class ArtistNotFound(SupabaseError):
@@ -137,8 +134,8 @@ class SupabaseStore:
                 return resp.status, (json.loads(raw) if raw.strip() else None)
         except urllib.error.HTTPError as e:
             # PostgREST puts the raised exception name in the body's
-            # `message` field (e.g. "trial_already_claimed"). Carry that
-            # short message only — never a raw body, never a key.
+            # `message` field. Carry that short message only — never a
+            # raw body, never a key.
             detail = ""
             try:
                 body = json.loads(e.read().decode())
@@ -179,35 +176,6 @@ class SupabaseStore:
             raise SupabaseError("a real email is required")
         rows = self.table_select("artists", {"email": email})
         return rows[0] if rows else None
-
-    # -- tap schema: trials (one time per email, ever) ------------------
-    def claim_trial(self, email: str, artist_id: str | None = None):
-        """Claim the 7-day Full Label trial for an email, through
-        tap.claim_trial(). A second claim for the same email raises
-        TrialAlreadyClaimed — the claim survives restarts because the
-        row lives in Postgres, not in process memory.
-        `artist_id` may be a tap artist uuid; otherwise the artist is
-        resolved by email first."""
-        email = (email or "").strip().lower()
-        if not email or "@" not in email:
-            raise SupabaseError("a real email is required")
-        if artist_id and _UUID_RE.match(artist_id):
-            tap_artist_id = artist_id
-        else:
-            row = self.artist_by_email(email)
-            if row is None:
-                raise ArtistNotFound(
-                    "no Supabase artist for %s — add the artist first" % email)
-            tap_artist_id = row["id"]
-        try:
-            self.rpc("tap_claim_trial",
-                     {"p_email": email, "p_artist_id": tap_artist_id})
-        except SupabaseError as e:
-            if "trial_already_claimed" in str(e):
-                raise TrialAlreadyClaimed(
-                    "trial already claimed for %s — one trial per email, ever" % email)
-            raise
-        return {"email": email, "artist_id": tap_artist_id, "trial": "claimed"}
 
     # -- tap schema: money (security-definer functions) -----------------
     def record_cleared_payment(self, artist_id: str, stripe_object_id: str,

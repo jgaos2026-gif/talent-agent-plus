@@ -22,13 +22,11 @@ Rules baked in:
     Full Label $129/mo|$1,290/yr. Try is capped at 3 active bookings and
     1 release (LIFETIME count of releases, see TRY_RELEASE_CAP_MODE).
     Downgrading into a tier you are already over is refused.
-  * Trial: exactly 7 days of Full Label, one time per email, ever.
-    claim_trial() records the claim permanently (it is part of the
-    sealed store file, so it survives save/load); a second claim for
-    the same email is refused. While a trial is live, the artist's
-    EFFECTIVE tier is Full Label (effective_tier()); when it ends the
-    artist drops back to their stored tier. Caps are enforced on the
-    effective tier, so a trial artist is uncapped while it runs.
+  * No free trial (removed 2026-11-16, John's rule: "No more free
+    trial 1st month half off"). Instead the first month on a monthly
+    paid tier is half off: Starter $9.50, Pro $24.50, Full Label
+    $64.50, then the full monthly price; yearly prices are unchanged.
+    See first_month_price_cents() and TIERS["first_month_cents"].
   * Human approval gates stay ON at every tier. This core never signs,
     publishes, or pays on its own. NOTE: `actor` is a string the CALLER
     asserts. This module enforces who may act per state, but real
@@ -105,22 +103,28 @@ COLLABORATOR_RULE = "OPTION_B_SPLIT_GROSS_PAY_FROM_V8"
 
 TIERS = {
     "try": {"name": "Try", "monthly_cents": 0, "yearly_cents": 0,
+            "first_month_cents": 0,
             "max_active_bookings": 3, "max_releases": 1},
     "starter": {"name": "Starter", "monthly_cents": 1900, "yearly_cents": 19000,
+                "first_month_cents": 950,
                 "max_active_bookings": None, "max_releases": None},
     "pro": {"name": "Pro", "monthly_cents": 4900, "yearly_cents": 49000,
+            "first_month_cents": 2450,
             "max_active_bookings": None, "max_releases": None},
     "full_label": {"name": "Full Label", "monthly_cents": 12900, "yearly_cents": 129000,
+                   "first_month_cents": 6450,
                    "max_active_bookings": None, "max_releases": None},
 }
 # "lifetime": every release ever created counts against the cap.
 TRY_RELEASE_CAP_MODE = "lifetime"
 
-# Trial: exactly 7 days of Full Label, one time per email, ever.
-# A live trial makes the artist's EFFECTIVE tier Full Label.
-TRIAL_DAYS = 7
-TRIAL_TIER = "full_label"
-TRIAL_SECONDS = TRIAL_DAYS * 24 * 3600
+# First month half off (2026-11-16, John's rule): the first month on
+# a monthly paid tier costs half the monthly price; yearly is
+# unchanged and Try is free. There is no free trial any more.
+def first_month_price_cents(tier: str) -> int:
+    """First-month price in cents for a monthly subscription on this
+    tier (half the monthly price; 0 for Try)."""
+    return TIERS[normalize_tier(tier)]["first_month_cents"]
 
 EXPENSE_CATEGORIES = ("travel", "taxes", "advertising", "pay", "wardrobe",
                       "cds", "online")
@@ -446,7 +450,7 @@ class Artist:
     skills: list = field(default_factory=list)   # e.g. ["music", "acting"]
     location: str = ""
     tier: str = "try"
-    email: str = ""  # lowercased contact email; binds the trial claim to the artist
+    email: str = ""  # lowercased contact email
 
 
 @dataclass
@@ -502,9 +506,11 @@ class TalentAgent:
         self.expenses: list[dict] = []
         self.messages: list[dict] = []
         self.receipts: list[dict] = []
-        # Trial claims: email (lowercased) -> claimed epoch seconds.
-        # One time per email, ever; part of the sealed store (see _dump),
-        # so a claim survives save/load. Never deleted, never re-issued.
+        # LEGACY, always empty: combined.py (HELD — an in-flight push
+        # owns it, do not edit) reads len(self.trial_claims) in
+        # owner_overview. The free trial was removed 2026-11-16, so
+        # this is never written; it exists only so that held read
+        # keeps working. Serialization always writes {} for it.
         self.trial_claims: dict[str, int] = {}
         # Reflex isolation events for this agent (gate faults on the
         # message path). Simulation-only evidence; never a certification.
@@ -550,48 +556,12 @@ class TalentAgent:
         self.artists[a.artist_id] = a
         return a
 
-    # -- trial: 7 days of Full Label, one time per email, ever ---------
-    def claim_trial(self, email: str, now: float | None = None) -> dict:
-        """Claim the 7-day Full Label trial for an email. A second claim
-        for the same email is refused, forever — the row in
-        trial_claims is the permanent record."""
-        email = (email or "").strip().lower()
-        if not email or "@" not in email:
-            raise AgentError("a real email is required to claim a trial")
-        if email in self.trial_claims:
-            raise AgentError(f"trial already claimed for {email} — one trial per email, ever")
-        claimed = int(now if now is not None else time.time())
-        self.trial_claims[email] = claimed
-        return {"email": email, "trial": "claimed", "tier": TRIAL_TIER,
-                "days": TRIAL_DAYS, "claimed_at": claimed,
-                "expires_at": claimed + TRIAL_SECONDS}
-
-    def trial_active(self, email: str, now: float | None = None) -> bool:
-        email = (email or "").strip().lower()
-        claimed = self.trial_claims.get(email)
-        if claimed is None:
-            return False
-        t = now if now is not None else time.time()
-        return claimed <= t < claimed + TRIAL_SECONDS
-
-    def trial_status(self, email: str, now: float | None = None) -> dict:
-        email = (email or "").strip().lower()
-        claimed = self.trial_claims.get(email)
-        if claimed is None:
-            return {"email": email, "trial": "never_claimed", "active": False}
-        return {"email": email, "trial": "claimed", "tier": TRIAL_TIER,
-                "days": TRIAL_DAYS, "claimed_at": claimed,
-                "expires_at": claimed + TRIAL_SECONDS,
-                "active": self.trial_active(email, now=now)}
-
     def effective_tier(self, artist_id: str, now: float | None = None) -> str:
-        """The tier that actually governs this artist right now: Full
-        Label while a trial is live on the artist's email, else the
-        stored tier. When the trial ends, the artist drops back."""
-        a = self._artist(artist_id)
-        if a.email and self.trial_active(a.email, now=now):
-            return TRIAL_TIER
-        return a.tier
+        """The tier that actually governs this artist right now: the
+        stored tier. (The free trial was removed 2026-11-16, so there
+        is no live-trial override any more; `now` is kept only so
+        existing callers keep working unchanged.)"""
+        return self._artist(artist_id).tier
 
     def _active_count(self, artist_id: str) -> int:
         return sum(1 for b in self.bookings.values()
@@ -639,8 +609,8 @@ class TalentAgent:
 
     # -- BOOK -----------------------------------------------------------
     def _check_tier_cap(self, artist: Artist, kind: str):
-        # Caps are enforced on the EFFECTIVE tier: a live trial counts
-        # as Full Label, so a trial artist is uncapped while it runs.
+        # Caps are enforced on the EFFECTIVE tier (the stored tier;
+        # there is no trial override any more).
         tier = self.effective_tier(artist.artist_id)
         cap = TIERS[tier]["max_active_bookings" if kind == "booking" else "max_releases"]
         if cap is None:
@@ -892,7 +862,9 @@ class TalentAgent:
                 "releases": [asdict(r) for r in self.releases.values()],
                 "expenses": self.expenses, "messages": self.messages,
                 "receipts": self.receipts, "counters": self._counters,
-                "trial_claims": dict(self.trial_claims),
+                # LEGACY: always {} — the trial is gone; combined.py
+                # (held) only reads its length. Never written.
+                "trial_claims": {},
                 "bct_chain_head": dict(self._bct_chain_head)}
 
     def save(self, path: str) -> dict:
@@ -949,10 +921,11 @@ class TalentAgent:
             agent.messages = list(data["messages"])
             agent.receipts = list(data["receipts"])
             agent._counters = dict(data["counters"])
-            # Trial claims are part of the sealed store; a file written
-            # before trials existed simply has none.
-            agent.trial_claims = {str(k): int(v) for k, v in
-                                  dict(data.get("trial_claims") or {}).items()}
+            # LEGACY: trial claims are never written any more (the
+            # trial was removed 2026-11-16). A store file written
+            # before the removal may still carry them; they are
+            # tolerated and dropped — the attribute stays {}.
+            agent.trial_claims = {}
             # BCT chain heads are part of the sealed store; a file written
             # before BCT gating existed simply has none.
             agent._bct_chain_head = {str(k): str(v) for k, v in
@@ -979,9 +952,8 @@ class TalentAgent:
                 raise AgentError(f"unknown tier {a.tier!r} on {a.artist_id}")
             if a.email and "@" not in a.email:
                 raise AgentError(f"invalid email on {a.artist_id}")
-        for email, claimed in self.trial_claims.items():
-            if "@" not in email or not isinstance(claimed, int) or claimed < 0:
-                raise AgentError(f"invalid trial claim for {email!r}")
+        if self.trial_claims:
+            raise AgentError("legacy trial claims must be empty")
         for o in self.opportunities.values():
             if o.kind not in OPPORTUNITY_KINDS or not _is_cents(o.pay_cents) or o.pay_cents < 0:
                 raise AgentError(f"invalid opportunity {o.opp_id}")
