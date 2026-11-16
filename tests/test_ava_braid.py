@@ -32,7 +32,7 @@ What is asserted here — and what is NOT:
   a booking.collect money change is refused and recorded.
 NOT covered here (needs the live project + John's env/key step):
 the live write->recall across apps against the real jga-apps
-Supabase chain, and applying migration 001_ava_unified.sql.
+Supabase chain, and applying migration 002_ava_unified.sql.
 The braid state in this workspace is "blocked" (no service-role
 key here) — the report says so plainly.
 """
@@ -450,7 +450,9 @@ class TestAvaServer(unittest.TestCase):
         cls.port = cls.srv.server_address[1]
         cls.base = "http://127.0.0.1:%d" % cls.port
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        _, r = call(cls.base, "/api/setup-owner", {"password": "owner-pass-123"})
+        os.environ["TAP_OWNER_SETUP_TOKEN"] = "test-only-bootstrap-token"
+        _, r = call(cls.base, "/api/setup-owner", {"password": "owner-pass-123",
+                                                   "setup_token": "test-only-bootstrap-token"})
         assert r.get("ok"), r
         _, r = call(cls.base, "/api/login-owner", {"password": "owner-pass-123"})
         cls.owner = r["token"]

@@ -60,7 +60,9 @@ class TestUpgrade(unittest.TestCase):
         cls.port = cls.srv.server_address[1]
         cls.base = "http://127.0.0.1:%d" % cls.port
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
-        _, r = call(cls.base, "/api/setup-owner", {"password": "owner-pass-123"})
+        os.environ["TAP_OWNER_SETUP_TOKEN"] = "test-only-bootstrap-token"
+        _, r = call(cls.base, "/api/setup-owner", {"password": "owner-pass-123",
+                                                   "setup_token": "test-only-bootstrap-token"})
         assert r.get("ok"), r
         _, r = call(cls.base, "/api/login-owner", {"password": "owner-pass-123"})
         cls.owner = r["token"]
@@ -212,6 +214,49 @@ class TestUpgrade(unittest.TestCase):
         s, policy = call(self.base, "/api/outbox/policy")
         self.assertEqual(s, 200)
         self.assertIn("first-ever visit", policy["boundary"])
+
+
+class TestOwnerBootstrapGate(unittest.TestCase):
+    """Live bootstrap gate (merged from main): /api/setup-owner requires
+    the TAP_OWNER_SETUP_TOKEN one-time secret — 503 when unset, 403 on
+    a wrong token. The gate runs before create_owner, so it holds even
+    with no owner set yet."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ["TAP_OWNER_SETUP_TOKEN"] = "test-only-bootstrap-token"
+        cls.mod = load_isolated_server()
+        cls.srv = cls.mod.ThreadingHTTPServer(("127.0.0.1", 0), cls.mod.Handler)
+        cls.port = cls.srv.server_address[1]
+        cls.base = "http://127.0.0.1:%d" % cls.port
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def test_wrong_setup_token_is_403(self):
+        s, r = call(self.base, "/api/setup-owner",
+                    {"password": "owner-pass-123", "setup_token": "wrong-token"})
+        self.assertEqual(s, 403, r)
+        self.assertIn("invalid owner bootstrap credential", r["error"])
+
+    def test_missing_setup_token_is_403(self):
+        s, r = call(self.base, "/api/setup-owner",
+                    {"password": "owner-pass-123"})
+        self.assertEqual(s, 403, r)
+
+    def test_bootstrap_disabled_without_env_var_is_503(self):
+        saved = os.environ.pop("TAP_OWNER_SETUP_TOKEN", None)
+        try:
+            s, r = call(self.base, "/api/setup-owner",
+                        {"password": "owner-pass-123",
+                         "setup_token": "test-only-bootstrap-token"})
+            self.assertEqual(s, 503, r)
+            self.assertIn("owner bootstrap is disabled", r["error"])
+        finally:
+            if saved is not None:
+                os.environ["TAP_OWNER_SETUP_TOKEN"] = saved
 
 
 if __name__ == "__main__":
