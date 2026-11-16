@@ -1,4 +1,4 @@
-# Talent Agent Plus — actual app, v1
+# Talent Agent Plus — actual app, v1.1
 
 A real, runnable app, not a mockup. Python stdlib only — no pip installs.
 
@@ -25,26 +25,132 @@ Money rules are the engine's, unchanged: cleared-only splits with
 the real 11VT, cuts out of V8 only, no bank movement, Stripe
 NOT_CONNECTED, no live distributor, no live social post.
 
+## Stripe (v1.1)
+
+`stripe_adapter.py` is the single place that talks to Stripe:
+stdlib-only, no `stripe` package. Mode from the secret-key prefix
+(`sk_live_` live, `sk_test_` test, anything else not connected);
+keys are re-read from the environment on every mode/status check,
+so a key change takes effect without rebuilding the app (explicit
+keys passed in code/tests never re-read). Webhook signatures are
+verified with HMAC + time tolerance; all `v1` values in the header
+are checked (secret rotation). A payment becomes a receipt only
+after Stripe reports the session paid, recorded through the same
+11VT paths as any cleared money. No key value is ever returned,
+logged, or included in an error message — mode strings only.
+
+## BCT proof — owner's side only (v1.1)
+
+The full BCT proof lives in the owner's side, separate: the
+owner-only proof panel (`/api/owner/bct-proof`) now verifies every
+booking individually — the recorded chain head must equal the hash
+of the booking's current state — and reports an ALL VERIFIED /
+INVESTIGATE verdict plus the Supabase evidence-chain result when a
+durable store is live. Nothing about BCT, chain heads, or the
+owner's room appears on the public side. The reflex probe is
+simulation-only and certifies nothing.
+
+## Offline outbox (v1.1)
+
+Everything still works with no data, not just the public pages.
+When an action cannot reach the server it is queued in the browser
+(localStorage) with an idempotency key, shown as PENDING with a
+count + list on both the public and owner sides, and replayed
+automatically to `POST /api/outbox/sync` when connectivity returns
+(`online` event + next load). Queued: artist signup, trial claim,
+booking offers, merch orders, Discover connection requests, tasks,
+call scheduling, Stripe checkout/confirm. Clearing money (collect,
+merch clear, pay-cut) is NEVER auto-applied from the queue — it
+always goes to owner review, because cleared money is split by
+11VT and cannot be un-split. A payment attempt offline queues as
+PENDING — never claimed as paid. The server keeps a replay cache
+keyed by (token, outbox kind, key), shared by direct POSTs carrying
+an `Idempotency-Key` header and by the sync endpoint, so a lost
+response can never double-apply a booking, an order, or a payment.
+`GET /api/outbox/policy` states the honest boundary: a first-ever
+visit with zero network cannot load at all; payments/Stripe can
+never complete offline; anything needing live Supabase/Stripe
+confirmation is queued, not completed. Core public flows (tiers,
+Discover) render from cache; owner pages render last-known data
+marked STALE with a timestamp.
+
+## AVA universal braid (v1.1) — shared memory + governed changes
+
+This app's AVA instance connects to the ONE shared AVA memory (Nov 5
+unification): one identity `ava`, one hash-chained memory every
+instance reads and writes, she lives in the Stitch.
+`supabase/migrations/002_ava_unified.sql` is the migration for the
+shared `ava` schema in the jga-apps Supabase project — **added, not
+applied**: applying it is a Supabase-dashboard step (John's).
+`ava_braid.py` is the client: canonical hash (one formula, Python and
+SQL identical), six-layer gate on every write, Supabase-first then
+verbatim local mirror, sync that stops on divergence instead of
+repairing it. `ava_authority.py` is AVA's governed change power.
+
+**Connection state — honest:** `GET /api/health` reports
+`"ava_braid": "blocked" | "pending" | "connected"` and the public
+identity fingerprint. In this workspace the state is **blocked** —
+no service-role key here. On Render the env is present, so the state
+there is **pending** until the migration is applied and the chain
+verifies. A live write→recall across apps is a follow-up needing
+John's env/key step; it is NOT claimed here.
+
+**What AVA may do (owner-only endpoints, `GET /api/ava/status`,
+`POST /api/ava/changes`, `GET /api/ava/decisions`):** `memory.write`
+(write to the shared chain), `task.add`, `call.schedule`,
+`call.script`, `campaign.draft` (draft only, never posted),
+`message.draft`, `production.note`, `content.fix` (recorded as
+pending-human — copy lives in files, AVA never rewrites them at
+runtime). Every request becomes a Decision Record (applied /
+refused / failed / pending-human), mirrored to the shared chain as
+a GOVERNANCE entry when reachable.
+
+**What AVA may NEVER do — coded refusals, the refusal itself
+recorded:** move money (`booking.collect`, `merch.clear`,
+`booking.pay-cut`), record a payment, change any price/tier/
+discount, sign anything, approve or release a release, cancel a
+booking, claim a trial, edit code/files/config at runtime, or touch
+the owner's room. "When you can't" means AVA is the fallback
+operator when Rumi is unavailable or lacks the access — NOT a
+bypass around John's approval.
+
 ## Tests
 
 ```bash
-python3 -m unittest tests.test_server -v
+~/workspace/venv-pytest/bin/pytest -q
 ```
 
-Verified 2026-11-04: full journey plus negatives — unauthenticated
-booking refused, double collect refused, wrong-amount clear refused,
-over-cap campaign spend refused, uncleared calculator refused,
-cut over V8 refused. $1,000 cleared gig → V8 $20,000 cents, cut
-$4,000 → V8 $16,000 cents. $5,000 calculator split sums exactly,
-V7 $6,000 cents. Frontend JS syntax-checked with node --check.
-Live server test: health, home page, empty Discover, owner
-setup/login all answered.
+168 tests, all passing (Nov 16, 2026). Covers: the full journey
+plus negatives — unauthenticated booking refused, double collect
+refused, wrong-amount clear refused, over-cap campaign spend
+refused, uncleared calculator refused, cut over V8 refused.
+$1,000 cleared gig → V8 $20,000 cents, cut $4,000 → V8 $16,000
+cents. $5,000 calculator split sums exactly, V7 $6,000 cents.
+Frontend JS syntax-checked with node --check. Live server test:
+health, home page, empty Discover, owner setup/login all answered.
+Plus the v1.1 suites (`tests/test_outbox.py`: queue while offline,
+sync on reconnect, no double-apply, stale marking, money queued
+offline is never auto-applied; `tests/test_upgrade.py`: canonical
+tier prices, 11VT rates and exact sums, Stripe env refresh,
+webhook verification, per-booking BCT verification incl.
+tampered-head detection, one trial per email ever, public page
+prices with no owner route or BCT content), plus the v1.1 braid
+suite (`tests/test_ava_braid.py`: canonical hash byte-for-byte
+against hand-written JSON, six-layer gate refusals per layer,
+write→recall through a fake shared chain, duplicate refusal, sync
+stopping on divergence, connection states, authority allow-list
+and every refusal kind incl. TAP's money kinds, owner-only
+`/api/ava/*` endpoints, AVA task.add applied end-to-end).
 
 ## Limits — read before a real artist uses it
 
 - Single-process, in-memory v1. Restarting the server clears all
   data and sessions. A public multi-user release needs a real
   database with transactions first.
+- No real charge has cleared end-to-end yet: that is proven only
+  by a real payment after deploy, not by these tests. Do not call
+  the app "live-proven" until then. These builds are testable
+  demos — mock Stripe in tests, real Stripe only after deploy.
 - Tokens live in browser localStorage in v1. A packaged phone app
   must move them to platform secure storage.
 - This zip is NOT an APK/AAB and is NOT on the Play Store. The

@@ -16,12 +16,31 @@ Money rules, unchanged from the engine:
 - Bookings and merch are split ONLY when cleared, with the real
   11VT (V1 15, V2 7.5, V3 3.5, V4 5, V5 2, V6 15, V7 residual,
   V8 20, V9 10, V10 8, V11 2). Collaborator cuts come out of V8 only.
-- No bank movement, no live Stripe charge, no live distributor,
-  no live social post. Posts are drafts, releases export locally,
-  payments are a registry (Stripe NOT_CONNECTED).
+- Stripe Checkout (stripe_adapter.py) creates Checkout Sessions /
+  PaymentIntents when STRIPE_SECRET_KEY is set — live for sk_live_,
+  test for sk_test_. A payment becomes a receipt here ONLY after
+  Stripe reports the session paid, recorded through the existing
+  collect()/clear_merch_order() paths (same 11VT ledger, same split).
+  With no key set, Stripe is NOT_CONNECTED and payments stay
+  receipt-only, exactly as before. The app itself moves no bank
+  funds directly; Stripe processes the charge. No live distributor,
+  no live social post. Posts are drafts, releases export locally.
 - Cleared status is NEVER toggled by a click. Clearing requires
   the cleared amount, and it must equal the order/booking amount
   the engine checks.
+
+Public / owner split:
+- "/" is the public sales site: hero, prices, create account, trial,
+  Discover. It has NO owner login and NO link to the owner portal.
+- The working app (owner + artist dashboard, BCT proof, 11VT, AVA
+  notes) lives ONLY at the hidden owner-portal route below — no link
+  from any public page points to it. The route is obscurity, not
+  security: the owner password is still the gate. An authenticated
+  artist can learn the route from GET /api/app-entry (token required);
+  unauthenticated visitors cannot.
+- Owner pages degrade gracefully offline (cached public data, clear
+  offline state, never a hard crash); the service worker caches
+  public pages/assets only, never owner pages or auth responses.
 
 Limits, stated so they cannot drift:
 - v1 is SINGLE-PROCESS and IN-MEMORY by default. Restarting the server
@@ -62,15 +81,66 @@ from combined import TalentAgentPlusComplete  # noqa: E402
 from talent_agent_plus import AgentError, split_cleared, OWNER  # noqa: E402
 from secure_agent import AuthError  # noqa: E402
 from supabase_store import SupabaseStore, SupabaseError, TrialAlreadyClaimed  # noqa: E402
+import outbox as outbox_mod  # noqa: E402
+from ava_braid import AvaBraid, AVA_FINGERPRINT  # noqa: E402
+from ava_authority import (AvaAuthority, ALLOWED as AVA_ALLOWED,  # noqa: E402
+                           REFUSED as AVA_REFUSED)  # noqa: E402
+
+# Offline outbox (v1.1): replay cache keyed by (token, outbox kind, key).
+# Replaying a key returns the original result and applies nothing
+# twice. In-memory in v1 (restart clears it — the same v1 limit as
+# the engine itself); the browser queue is the durable copy.
+REPLAY_CACHE = {}
+OUTBOX = outbox_mod.Outbox()
 
 APP = TalentAgentPlusComplete()
-VERSION = "1.0.0-app"
+VERSION = "1.1.0-app"
+
+# Hidden owner-portal route. No public page links to it, and the public
+# site never names it. This is obscurity, NOT security — the owner
+# password is the real gate. Recorded in the coordinator's plan file
+# (John's own document), not in any public page.
+OWNER_PORTAL_PATH = "/owner-access-7f3a9c2e1b8d"
 
 # Durable store (Supabase) if configured and reachable at startup;
 # otherwise the existing in-memory store, exactly as before.
 # Never crashes, never logs a key — see supabase_store.py.
 STORE = SupabaseStore.from_env()
 STORE_MODE = "supabase" if STORE.initialize() else "in-memory"
+
+# AVA shared-memory braid (v1.1, Pass 3): one identity `ava`, one
+# hash-chained memory every AVA instance reads and writes. BRAID
+# connects to the shared `ava` chain in the jga-apps Supabase
+# project (migration supabase/migrations/002_ava_unified.sql must be
+# applied in the dashboard first). initialize() is best-effort and
+# never raises; in this workspace there is no service-role key, so
+# the state is "blocked" until John's env/key step. See ava_braid.py
+# for the honest state machine (blocked / pending / connected).
+# AUTHORITY is AVA's governed change power: she is the fallback
+# operator when Rumi is unavailable or lacks the access — NOT a
+# bypass around John's approval. Every request is a Decision Record;
+# money, prices, signing, and releases are refused in code
+# (ava_authority.py). The owner credential is the authorization:
+# these endpoints are owner-only.
+BRAID = AvaBraid.from_env()
+BRAID.initialize()
+AUTHORITY = AvaAuthority(
+    braid=BRAID,
+    appliers={
+        "task.add": lambda tok, p: APP.add_task(
+            tok, p["artist_id"], p.get("kind", ""), p.get("title", ""),
+            p.get("due", "")),
+        "call.schedule": lambda tok, p: APP.schedule_call(
+            tok, p["artist_id"], p["contact"], p["purpose"], p.get("date", "")),
+        "call.script": lambda tok, p: APP.draft_call_script(
+            tok, p["call_id"], p["text"]),
+        "campaign.draft": lambda tok, p: APP.draft_post(
+            tok, p["campaign_id"], p["text"]),
+        "message.draft": lambda tok, p: APP.draft_message(
+            tok, p["artist_id"], p.get("title", p.get("to", "")), p["text"]),
+        "production.note": lambda tok, p: APP.production_note(
+            tok, p["production_id"], p["text"]),
+    })
 
 # In-memory trial claims, used ONLY when Supabase is not live.
 # Process-local: does NOT survive a restart (the v1 limit the Supabase
@@ -132,14 +202,155 @@ class Handler(BaseHTTPRequestHandler):
             return auth[7:]
         return ""
 
+    def _require_token_or_raise(self):
+        """Require any valid session (owner or artist)."""
+        principal = APP.secure._require(self._token())
+        return principal
+
+    # -- offline outbox: idempotency replay -------------------------
+    def _idem_key(self):
+        return (self.headers.get("Idempotency-Key") or "").strip() or None
+
+    def _replay_get(self, scope, token, key):
+        if not key:
+            return None
+        hit = REPLAY_CACHE.get((token, scope, key))
+        if hit is None:
+            return None
+        out = dict(hit)
+        out["idempotent_replay"] = True
+        return out
+
+    def _replay_put(self, scope, token, key, result):
+        # Results may be dataclasses (Booking, Order) — serialize them
+        # the same way _send does, so a replay returns the same JSON.
+        if key:
+            REPLAY_CACHE[(token, scope, key)] = ser(result)
+
+    def _apply_sync_item(self, tok, kind, b):
+        """Apply one queued outbox item. Only allowlisted kinds reach
+        here (the caller checks classify(kind) first); money-clearing
+        kinds (collect / merch.clear / pay-cut) never reach here —
+        they go to needs-review."""
+        if kind == "signup":
+            artist = APP.public_signup(b.get("name", ""), b.get("email", ""),
+                                       b.get("password", ""))
+            trial = None
+            if b.get("trial") is True:
+                trial = self._claim_trial_public(artist.email, artist.artist_id)
+            token = APP.login_artist(artist.artist_id, b["password"])
+            return {"ok": True, "artist_id": artist.artist_id,
+                    "email": artist.email, "tier": artist.tier,
+                    "token": token, "principal": artist.artist_id,
+                    "trial": trial}
+        if kind == "trial.claim":
+            return {"ok": True,
+                    **self._claim_trial_public((b.get("email") or ""),
+                                               b.get("artist_id"))}
+        if kind == "booking.offer":
+            return APP.offer_booking(tok, b["artist_id"], b["opp_id"])
+        if kind == "merch.order":
+            return APP.order_merch(tok, b["artist_id"], b["product_id"],
+                                   int(b["qty"]))
+        if kind == "discover.connect":
+            return APP.request_connection(b["artist_id"], b["seeker_name"],
+                                          b["seeker_contact"], b.get("message", ""))
+        if kind == "task.add":
+            return APP.add_task(tok, b["artist_id"], b["kind"], b["title"],
+                                b.get("due", ""))
+        if kind == "call.schedule":
+            return APP.schedule_call(tok, b["artist_id"], b["contact"],
+                                     b["purpose"], b.get("date", ""))
+        if kind == "stripe.checkout":
+            # Creates the Checkout Session ONLY. Nothing is charged and
+            # nothing is marked paid here — payment becomes real only
+            # when Stripe reports it paid and stripe.confirm records it.
+            # Public sales checkouts (no sign-in) use the public path.
+            if b.get("public") is True:
+                out = APP.create_public_subscription_checkout(
+                    artist_id=b.get("artist_id"), tier=b.get("tier"),
+                    yearly=bool(b.get("yearly")),
+                    success_url=b.get("success_url", ""),
+                    cancel_url=b.get("cancel_url", ""))
+            else:
+                out = APP.create_stripe_checkout(
+                    tok, kind=b.get("checkout_kind", "subscription"),
+                    artist_id=b.get("artist_id"), tier=b.get("tier"),
+                    yearly=bool(b.get("yearly")),
+                    booking_id=b.get("booking_id"), order_id=b.get("order_id"),
+                    success_url=b.get("success_url", ""),
+                    cancel_url=b.get("cancel_url", ""))
+            out["payment_pending_not_paid"] = True
+            return out
+        if kind == "stripe.confirm":
+            out = APP.record_stripe_payment(tok, b["session_id"])
+            out["supabase_record"] = self._record_cleared_supabase(out)
+            return out
+        raise AgentError("unknown outbox kind %r" % (kind,))
+
+    def _outbox_sync(self, tok, body):
+        """POST /api/outbox/sync — replay the browser's queued actions
+        after reconnect. Per-item result: synced / failed (kept in the
+        queue, error shown) / needs-review (kept for the owner, never
+        auto-applied). Nothing is silently dropped. Public kinds
+        (signup, trial.claim, discover.connect) need no session — those
+        endpoints are public already; every other kind needs a valid
+        session for that item, or the item fails with 'sign in again'."""
+        results = []
+        for item in (body.get("items") or []):
+            if not isinstance(item, dict):
+                continue
+            key = (item.get("idempotency_key") or "").strip()
+            kind = item.get("kind") or ""
+            policy = outbox_mod.classify(kind)
+            base = {"idempotency_key": key, "kind": kind,
+                    "label": policy["label"]}
+            cached = self._replay_get(kind, tok, key) if key else None
+            if cached is not None:
+                base.update({"status": "synced", "idempotent_replay": True,
+                             "result": cached})
+                results.append(base)
+                continue
+            if not policy["auto_retry"]:
+                base.update({"status": "needs-review",
+                             "reason": policy.get("review_reason")
+                             or policy.get("note", "")})
+                results.append(base)
+                continue
+            if kind not in ("signup", "trial.claim", "discover.connect"):
+                try:
+                    self._require_token_or_raise()
+                except Exception as e:
+                    base.update({"status": "failed",
+                                 "error": "sign in again to send this: " + str(e)})
+                    results.append(base)
+                    continue
+            try:
+                result = self._apply_sync_item(tok, kind, item.get("body") or {})
+            except Exception as e:
+                base.update({"status": "failed", "error": str(e)})
+                results.append(base)
+                continue
+            self._replay_put(kind, tok, key, result)
+            base.update({"status": "synced", "result": result})
+            results.append(base)
+        return {"ok": True, "results": results,
+                "boundary": outbox_mod.OFFLINE_BOUNDARY}
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
         try:
             if path == "/":
                 return self._send_file(os.path.join(HERE, "frontend", "index.html"), "text/html")
+            if path == OWNER_PORTAL_PATH:
+                return self._send_file(os.path.join(HERE, "frontend", "owner.html"), "text/html")
             if path.startswith("/frontend/"):
                 name = os.path.basename(path)
+                # The owner app is served ONLY at the hidden route above.
+                # A direct guess at /frontend/owner.html gets a 404.
+                if name == "owner.html":
+                    return self._send(404, {"error": "not found"})
                 ctype = {"html": "text/html", "js": "text/javascript",
                          "css": "text/css", "json": "application/json",
                          "svg": "image/svg+xml"}.get(name.rsplit(".", 1)[-1], "text/plain")
@@ -147,7 +358,70 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self._send(200, {"ok": True, "product": "Talent Agent Plus",
                                         "version": VERSION, "banking_execution": "NONE_LEDGER_RECEIPT_ONLY",
-                                        "store": STORE_MODE, "supabase_configured": STORE.configured})
+                                        "store": STORE_MODE, "supabase_configured": STORE.configured,
+                                        "stripe": APP.stripe.mode,
+                                        "stripe_configured": APP.stripe.configured,
+                                        "ava_braid": BRAID.status()["state"],
+                                        "ava_identity": AVA_FINGERPRINT})
+            if path == "/api/public/tiers":
+                # Public price list — no token needed (it is the sales page).
+                from tiers import all_tiers as _all_tiers
+                return self._send(200, _all_tiers())
+            if path == "/api/outbox/policy":
+                return self._send(200, {"ok": True,
+                                        "boundary": outbox_mod.OFFLINE_BOUNDARY,
+                                        "kinds": {k: {"auto_retry": v["auto_retry"],
+                                                      "is_payment": v["is_payment"],
+                                                      "label": v["label"],
+                                                      "note": v["note"]}
+                                                  for k, v in outbox_mod.KINDS.items()}})
+            if path == "/api/ava/status":
+                # Owner-only: braid state + identity + the change
+                # scope AVA is allowed to act in (and what she may
+                # never do). The fingerprint is public by design;
+                # nothing here carries a key or room content.
+                if APP.secure._require(self._token()) != OWNER:
+                    raise AuthError("owner only")
+                return self._send(200, {"ok": True,
+                                        "braid": BRAID.status(),
+                                        "allowed": AVA_ALLOWED,
+                                        "refused": AVA_REFUSED,
+                                        "decisions_recorded": len(AUTHORITY.decisions())})
+            if path == "/api/ava/decisions":
+                # Owner-only audit ledger: every AVA change request,
+                # applied / refused / failed / pending-human.
+                if APP.secure._require(self._token()) != OWNER:
+                    raise AuthError("owner only")
+                return self._send(200, {"ok": True,
+                                        "decisions": ser(AUTHORITY.decisions())})
+            if path == "/api/app-entry":
+                # Authenticated users only: reveals the (hidden) working-app
+                # route to someone who already holds a valid session.
+                self._require_token_or_raise()
+                return self._send(200, {"entry": OWNER_PORTAL_PATH})
+            if path == "/api/owner/overview":
+                if APP.secure._require(self._token()) != OWNER:
+                    raise AuthError("owner only")
+                out = APP.owner_overview(self._token())
+                out["store"] = STORE_MODE
+                out["supabase_configured"] = STORE.configured
+                return self._send(200, out)
+            if path == "/api/owner/bct-proof":
+                if APP.secure._require(self._token()) != OWNER:
+                    raise AuthError("owner only")
+                out = APP.bct_proof(self._token())
+                if STORE.enabled:
+                    try:
+                        out["supabase_evidence_chain_valid"] = STORE.verify_evidence_chain()
+                    except SupabaseError as e:
+                        out["supabase_evidence_chain_valid"] = None
+                        out["supabase_evidence_note"] = "verify failed: " + str(e)
+                else:
+                    out["supabase_evidence_chain_valid"] = None
+                    out["supabase_evidence_note"] = (
+                        "Supabase is not configured — running in-memory; "
+                        "in-process BCT proof only, nothing to verify")
+                return self._send(200, out)
             if path == "/api/store/verify":
                 if APP.secure._require(self._token()) != OWNER:
                     raise AuthError("owner only")
@@ -208,9 +482,80 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        # Stripe webhook: needs the RAW body for signature verification,
+        # so it is handled before the JSON body parser runs.
+        if path == "/api/stripe/webhook":
+            return self._stripe_webhook()
         body = self._body()
         tok = self._token()
         try:
+            if path == "/api/outbox/sync":
+                return self._send(200, self._outbox_sync(tok, body))
+            if path == "/api/ava/changes":
+                # Owner-only: AVA's governed change requests. AVA
+                # authenticates as owner (she holds the owner
+                # credential as fallback operator). The authority
+                # module decides applied / refused / failed /
+                # pending-human and records every request; this
+                # handler never applies anything on its own.
+                if APP.secure._require(tok) != OWNER:
+                    raise AuthError("owner only")
+                payload = dict(body.get("payload") or {})
+                rec = AUTHORITY.request_change(
+                    body.get("kind"), body.get("target"), payload, token=tok)
+                return self._send(200, {"ok": True, "decision": ser(rec)})
+            if path == "/api/public/signup":
+                key = self._idem_key()
+                hit = self._replay_get("signup", tok, key)
+                if hit is not None:
+                    return self._send(200, hit)
+                artist = APP.public_signup(body.get("name", ""), body.get("email", ""),
+                                           body.get("password", ""))
+                trial = None
+                if body.get("trial") is True:
+                    trial = self._claim_trial_public(artist.email, artist.artist_id)
+                token = APP.login_artist(artist.artist_id, body["password"])
+                result = {"ok": True, "artist_id": artist.artist_id,
+                          "email": artist.email, "tier": artist.tier,
+                          "token": token, "principal": artist.artist_id,
+                          "trial": trial,
+                          "note": "Try tier. Upgrade with a paid checkout; "
+                                  "the tier is set only after Stripe confirms payment."}
+                self._replay_put("signup", tok, key, result)
+                return self._send(200, result)
+            if path == "/api/public/trial/claim":
+                email = (body.get("email") or "").strip().lower()
+                return self._send(200, {"ok": True,
+                                        **self._claim_trial_public(email, body.get("artist_id"))})
+            if path == "/api/public/checkout":
+                # Public sales checkout: subscription only, for an existing
+                # artist account. Booking/merch checkouts need a session
+                # (see /api/stripe/checkout). Graceful when unconfigured.
+                if body.get("kind", "subscription") != "subscription":
+                    raise AgentError("public checkout is for tier subscriptions only; "
+                                     "sign in for booking or merch payments")
+                return self._send(200, APP.create_public_subscription_checkout(
+                    artist_id=body["artist_id"], tier=body["tier"],
+                    yearly=bool(body.get("yearly")),
+                    success_url=body.get("success_url", ""),
+                    cancel_url=body.get("cancel_url", "")))
+            if path == "/api/stripe/checkout":
+                return self._send(200, APP.create_stripe_checkout(
+                    tok, kind=body.get("kind", "subscription"),
+                    artist_id=body.get("artist_id"), tier=body.get("tier"),
+                    yearly=bool(body.get("yearly")),
+                    booking_id=body.get("booking_id"), order_id=body.get("order_id"),
+                    success_url=body.get("success_url", ""),
+                    cancel_url=body.get("cancel_url", "")))
+            if path == "/api/stripe/confirm":
+                key = self._idem_key()
+                hit = self._replay_get("stripe.confirm", tok, key)
+                if hit is not None:
+                    return self._send(200, hit)
+                out = APP.record_stripe_payment(tok, body["session_id"])
+                out["supabase_record"] = self._record_cleared_supabase(out)
+                self._replay_put("stripe.confirm", tok, key, out)
+                return self._send(200, out)
             if path == "/api/setup-owner":
                 bootstrap = os.environ.get("TAP_OWNER_SETUP_TOKEN", "")
                 supplied = body.get("setup_token", "")
@@ -243,7 +588,13 @@ class Handler(BaseHTTPRequestHandler):
                                                            body.get("skills", []), body.get("location", ""),
                                                            body.get("date", ""), int(body.get("pay_cents", 0))))
             if path == "/api/bookings/offer":
-                return self._send(200, APP.offer_booking(tok, body["artist_id"], body["opp_id"]))
+                key = self._idem_key()
+                hit = self._replay_get("booking.offer", tok, key)
+                if hit is not None:
+                    return self._send(200, hit)
+                result = APP.offer_booking(tok, body["artist_id"], body["opp_id"])
+                self._replay_put("booking.offer", tok, key, result)
+                return self._send(200, result)
             if path == "/api/bookings/approve":
                 return self._send(200, APP.approve_booking(tok, body["booking_id"]))
             if path == "/api/bookings/confirm":
@@ -277,7 +628,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, APP.add_product(tok, body["artist_id"], body["name"], body["kind"],
                                                        int(body["price_cents"]), int(body["stock"])))
             if path == "/api/shop/order":
-                return self._send(200, APP.order_merch(tok, body["artist_id"], body["product_id"], int(body["qty"])))
+                key = self._idem_key()
+                hit = self._replay_get("merch.order", tok, key)
+                if hit is not None:
+                    return self._send(200, hit)
+                result = APP.order_merch(tok, body["artist_id"], body["product_id"], int(body["qty"]))
+                self._replay_put("merch.order", tok, key, result)
+                return self._send(200, result)
             if path == "/api/shop/confirm":
                 return self._send(200, APP.confirm_merch_order(tok, body["order_id"]))
             if path == "/api/shop/clear":
@@ -365,6 +722,85 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": str(e)})
         except Exception as e:
             self._send(500, {"error": type(e).__name__ + ": " + str(e)})
+
+    # -- Stripe webhook / durable trial + payment recording ------------
+    def _stripe_webhook(self):
+        """POST /api/stripe/webhook — Stripe server-to-server events.
+        Fail closed: no webhook secret configured, or a bad signature,
+        is a 400 and nothing is recorded. Only checkout.session.completed
+        (paid) is acted on; every other event type is acknowledged and
+        ignored."""
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        try:
+            if not APP.stripe._webhook_secret:
+                return self._send(400, {"error": "webhook secret is not configured"})
+            if not APP.stripe.verify_webhook_signature(
+                    raw, self.headers.get("Stripe-Signature") or ""):
+                return self._send(400, {"error": "invalid webhook signature"})
+            event = json.loads(raw.decode())
+            if event.get("type") == "checkout.session.completed":
+                session = event.get("data", {}).get("object", {})
+                out = APP.record_stripe_webhook(session)
+                out["supabase_record"] = self._record_cleared_supabase(out)
+                return self._send(200, {"ok": True, "received": True, **out})
+            return self._send(200, {"ok": True, "received": True,
+                                    "ignored_type": event.get("type")})
+        except (AgentError, AuthError) as e:
+            return self._send(400, {"error": str(e)})
+        except Exception as e:
+            return self._send(500, {"error": type(e).__name__ + ": " + str(e)})
+
+    def _claim_trial_public(self, email: str, artist_id=None) -> dict:
+        """Claim the 7-day trial for an email (public self-service).
+        Durable via Supabase when live, else the in-memory core claim.
+        One time per email, ever — a second claim is refused."""
+        email = (email or "").strip().lower()
+        if "@" not in email:
+            raise AgentError("a real email is required to claim a trial")
+        if STORE.enabled:
+            try:
+                claimed = STORE.claim_trial(email, artist_id)
+                # Mirror the claim in-memory too, so the trial takes
+                # effect on the live engine (effective_tier reads the
+                # core claim); a duplicate here just means it is already
+                # recorded, which is fine.
+                try:
+                    APP.core.claim_trial(email)
+                except AgentError:
+                    pass
+                return {"ok": True, "store": STORE_MODE, **claimed}
+            except TrialAlreadyClaimed as e:
+                raise AgentError(str(e))
+            except SupabaseError:
+                # Durable claim unavailable (e.g. no Supabase artist row
+                # yet): fall through to the in-memory core claim rather
+                # than refusing a legitimate first trial.
+                pass
+        claimed = APP.core.claim_trial(email)
+        return {"ok": True, "store": STORE_MODE, **claimed}
+
+    def _record_cleared_supabase(self, recorded: dict) -> dict:
+        """Best-effort durable recording of a Stripe-cleared payment in
+        Supabase (tap_record_cleared_payment — idempotent on the Stripe
+        object id, splits 11VT in the database). The in-memory receipt
+        is already recorded by the caller; a Supabase failure is reported
+        as a note, never a crash and never a double record here."""
+        if not STORE.enabled or not isinstance(recorded, dict):
+            return {"ok": None, "note": "Supabase is not configured — in-memory receipt only"}
+        if recorded.get("kind") not in ("booking", "merch"):
+            return {"ok": None, "note": "subscription revenue is not artist cleared money; no ledger entry"}
+        try:
+            STORE.record_cleared_payment(
+                artist_id=recorded["artist_id"],
+                stripe_object_id=recorded["stripe_session_id"],
+                stage=recorded["stage"], amount_cents=recorded["amount_cents"],
+                actor="owner",
+                booking_id=recorded.get("booking_id"),
+                design_order_id=None)
+            return {"ok": True, "store": STORE_MODE}
+        except SupabaseError as e:
+            return {"ok": False, "store": STORE_MODE, "note": "Supabase record failed: " + str(e)}
 
 
 def main():
