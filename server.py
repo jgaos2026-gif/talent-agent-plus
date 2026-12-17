@@ -328,6 +328,17 @@ def ser(obj):
     return str(obj)
 
 
+# Largest request body accepted (bytes), JSON API and Stripe webhook
+# alike. A negative, non-numeric, or larger Content-Length is refused
+# before any bytes are read, so one request cannot hold a worker
+# reading forever or make the server buffer an arbitrary body.
+MAX_BODY_BYTES = 1024 * 1024
+
+
+class BodyError(Exception):
+    """Malformed or oversized request body: (status, message)."""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -355,8 +366,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _content_length(self):
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        if not raw_len.isdigit():
+            # Negative or non-numeric: rfile.read(-1) would block
+            # until the client closes the connection.
+            self.close_connection = True
+            raise BodyError(400, "invalid Content-Length")
+        n = int(raw_len)
+        if n > MAX_BODY_BYTES:
+            self.close_connection = True
+            raise BodyError(413, "request body too large")
+        return n
+
     def _body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        n = self._content_length()
         if not n:
             return {}
         try:
@@ -685,9 +709,12 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         # Stripe webhook: needs the RAW body for signature verification,
         # so it is handled before the JSON body parser runs.
-        if path == "/api/stripe/webhook":
-            return self._stripe_webhook()
-        body = self._body()
+        try:
+            if path == "/api/stripe/webhook":
+                return self._stripe_webhook()
+            body = self._body()
+        except BodyError as e:
+            return self._send(e.args[0], {"error": e.args[1]})
         tok = self._token()
         try:
             if path == "/api/outbox/sync":
@@ -792,6 +819,12 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("kind", "subscription") != "subscription":
                     raise AgentError("public checkout is for tier subscriptions only; "
                                      "sign in for booking or merch payments")
+                # An unknown artist is a plain refusal, never an urgent
+                # "payment problem": checked before the reporter so an
+                # anonymous caller cannot flood the owner's problems
+                # list (and texts) with made-up artist ids.
+                if body.get("artist_id") not in APP.core.artists:
+                    raise AgentError("unknown artist %r" % (body.get("artist_id"),))
                 try:
                     return self._send(200, self._create_subscription_checkout(
                         artist_id=body["artist_id"], tier=body["tier"],
@@ -806,6 +839,9 @@ class Handler(BaseHTTPRequestHandler):
                         detail=str(e))
                     raise
             if path == "/api/stripe/checkout":
+                # Signed-in only: a missing/expired session is refused
+                # before the problem reporter (no anonymous flood).
+                APP.secure._require(tok)
                 try:
                     kind = body.get("kind", "subscription")
                     if kind == "subscription":
@@ -833,6 +869,9 @@ class Handler(BaseHTTPRequestHandler):
                 hit = self._replay_get("stripe.confirm", tok, key)
                 if hit is not None:
                     return self._send(200, hit)
+                # Signed-in only (as _confirm_stripe_session requires):
+                # checked before the problem reporter.
+                APP.secure._require(tok)
                 try:
                     out = self._confirm_stripe_session(tok, body["session_id"])
                 except Exception as e:
@@ -998,7 +1037,7 @@ class Handler(BaseHTTPRequestHandler):
         is a 400 and nothing is recorded. Only checkout.session.completed
         (paid) is acted on; every other event type is acknowledged and
         ignored."""
-        n = int(self.headers.get("Content-Length") or 0)
+        n = self._content_length()
         raw = self.rfile.read(n) if n else b""
         try:
             if not APP.stripe._webhook_secret:
