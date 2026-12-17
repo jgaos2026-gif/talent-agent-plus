@@ -148,7 +148,7 @@ applied; applying it is a Supabase-dashboard step (John's).
 ~/workspace/venv-pytest/bin/pytest -q
 ```
 
-251 tests, all passing (Nov 16, 2026). Covers: the full journey
+242 passed and 1 skipped on 2026-12-17 (Linux, Python 3.12; run with HTTP(S)_PROXY unset — the server tests talk to 127.0.0.1). The earlier "251" count did not match the suite: the unchanged suite has 240 passing + 1 skipped (`test_reflex_talent_agent_plus` skips when its external reference file is absent), plus 2 hardening regression tests. Covers: the full journey
 plus negatives — unauthenticated booking refused, double collect
 refused, wrong-amount clear refused, over-cap campaign spend
 refused, uncleared calculator refused, cut over V8 refused.
@@ -170,6 +170,8 @@ stopping on divergence, connection states, authority allow-list
 and every refusal kind incl. TAP's money kinds, owner-only
 `/api/ava/*` endpoints, AVA task.add applied end-to-end).
 
+Security regression tests (`tests/test_hardening_2026_12_17.py`, both fail on 60124aa and pass after the fix): anonymous calls to `/api/public/checkout` (made-up artist), `/api/stripe/checkout` and `/api/stripe/confirm` create no owner problem, and negative / non-numeric / oversized `Content-Length` is refused with 400/413 on the JSON API and the Stripe webhook.
+
 ## Limits — read before a real artist uses it
 
 - Single-process, in-memory v1. Restarting the server clears all
@@ -189,3 +191,4 @@ and every refusal kind incl. TAP's money kinds, owner-only
 - This is a tool for artist self-representation, not a licensed
   talent agency. Union and CA/NY bookings go through a licensed
   franchised agent or attorney.
+- Not tested: login rate limiting / lockout (there is none), account-enumeration-safe login errors (errors differ for unknown email vs wrong password), and behavior under real concurrent load.
